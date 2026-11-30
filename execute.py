@@ -17,15 +17,31 @@ errors — they're printed and reflected in the exit code.
 
 from __future__ import annotations
 
+import importlib.util as _ilu
 import json
 import os
 import sys
 
-# Run from plugin dir so the hooks.py import works regardless of CWD.
 _HERE = os.path.dirname(os.path.abspath(__file__))
-if _HERE not in sys.path:
-    sys.path.insert(0, _HERE)
 _SCRIPTS = os.path.join(_HERE, "scripts")
+
+# Load plugin modules by ABSOLUTE PATH through the shared loader, exactly as
+# every handler does. This used to `sys.path.insert(0, _HERE)` and then
+# `import hooks` / `import vibe_trading_bin`, which:
+#   - mutated the process-wide import path (the thing invariant 26 exists to
+#     stop), and
+#   - created a SECOND `vibe_trading_bin` module object whose `_SETTINGS_PATH`
+#     and config memo are invisible to the shared MCP pool. The Plugins UI
+#     runner imports this file and calls main() IN-PROCESS, so that duplicate
+#     was live, not theoretical.
+_vt = sys.modules.get('vibe_trading_loader')
+if _vt is None:
+    _spec = _ilu.spec_from_file_location(
+        'vibe_trading_loader', os.path.join(_HERE, 'vibe_trading_loader.py'))
+    _vt = _ilu.module_from_spec(_spec)
+    sys.modules['vibe_trading_loader'] = _vt
+    _spec.loader.exec_module(_vt)
+
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
@@ -46,7 +62,7 @@ def _check_files() -> bool:
     # (it previously checked 24 of 60+ shipped files and still reported
     # "all required files present").
     try:
-        import hooks as _hooks  # noqa: E402  # local plugin import
+        _hooks = _vt.load('hooks')  # absolute-path load (invariant 26)
         status = _hooks.check_required_files()
     except Exception as e:
         _print(f"[{PLUGIN_NAME}] ERROR: cannot read the shipped-file manifest: {e}")
@@ -122,12 +138,11 @@ def _resolve_mcp_command() -> "str | None":
     exec shell's context (the interactive venv) and could differ from the app
     process's choice, which is exactly what the two-venv trap caused.
     """
-    import vibe_trading_bin as _bin  # noqa: E402
+    _bin = _vt.load('vibe_trading_bin')  # absolute-path load (invariant 26)
     return _bin.resolve_mcp_command()
 
 
 def _check_installation() -> dict:
-    import shutil
     info = {"vibe_trading_ai_installed": False, "console_script": False, "console_script_path": None}
     try:
         import importlib.metadata as md  # type: ignore
@@ -151,8 +166,8 @@ def _check_installation() -> dict:
 
 def _run_install_hook() -> dict:
     try:
-        import hooks  # type: ignore  # noqa: E402
-        result = hooks.install()
+        _hooks = _vt.load('hooks')
+        result = _hooks.install()
         _print(f"[{PLUGIN_NAME}] OK: hooks.install() returned {json.dumps(result, ensure_ascii=False)}")
         return result
     except Exception as e:
@@ -161,11 +176,16 @@ def _run_install_hook() -> dict:
 
 
 def _probe_mcp_server() -> dict:
-    """Best-effort: send initialize + tools/list to the MCP server."""
+    """Best-effort: send initialize + tools/list to the MCP server.
+
+    Routes through the shared session pool (invariant 22). This used to build
+    its own `stdio_client`, which is a private 8-25s cold boot per call; the
+    pool amortises it, and the probe then reports on the same session the
+    WebUI would use.
+    """
     try:
-        from mcp import ClientSession, StdioServerParameters
-        from mcp.client.stdio import stdio_client
         import asyncio
+        _mcp = _vt.load('vibe_trading_mcp')
     except Exception as e:
         return {"probed": False, "error": f"mcp client not importable: {e}"}
 
@@ -173,21 +193,30 @@ def _probe_mcp_server() -> dict:
         cmd = _resolve_mcp_command()
         if not cmd:
             return {"probed": False, "error": "vibe-trading-mcp not on PATH"}
-        params = StdioServerParameters(command=cmd, args=[], env=None)
         try:
-            async with stdio_client(params) as (read, write):
-                async with ClientSession(read, write) as session:
-                    # Cold start is 8-25s (AGENTS.md invariant 1); 10s lost
-                    # that race intermittently. Same budgets as api/tools.py.
-                    await asyncio.wait_for(session.initialize(), timeout=25)
-                    res = await asyncio.wait_for(session.list_tools(), timeout=15)
-                    names = sorted([t.name for t in (res.tools or [])])
-                    return {"probed": True, "tool_count": len(names), "sample_tools": names[:10]}
+            # Budgets match api/tools.py: cold start is 8-25s (invariant 1),
+            # so a 10s init lost that race intermittently.
+            res = await _mcp.list_tools(command=cmd, inner=15.0, outer=45.0)
         except Exception as e:
             return {"probed": False, "error": str(e)[:300]}
+        if not res.get('ok'):
+            return {"probed": False, "error": str(res.get('error'))[:300]}
+        names = sorted(res.get('tools') or [])
+        return {"probed": True, "tool_count": len(names), "sample_tools": names[:10]}
+
+    async def _run_and_shutdown():
+        # The pool keeps warm sessions alive; a CLI health check must not
+        # leave one holding a server subprocess after the process exits.
+        try:
+            return await _run()
+        finally:
+            try:
+                await _mcp.shutdown()
+            except Exception:
+                pass
 
     try:
-        return asyncio.run(asyncio.wait_for(_run(), timeout=45))
+        return asyncio.run(asyncio.wait_for(_run_and_shutdown(), timeout=60))
     except Exception as e:
         return {"probed": False, "error": str(e)[:300]}
 
@@ -202,8 +231,8 @@ def verify_resolver() -> dict:
     False whenever the two disagree, or the pin points at a missing file.
     """
     try:
-        import hooks as _hooks  # noqa: E402  # local plugin import
-        import vibe_trading_bin as _bin  # noqa: E402
+        _hooks = _vt.load('hooks')
+        _bin = _vt.load('vibe_trading_bin')
     except Exception as e:
         return {"ok": False, "error": f"cannot import plugin modules: {e}"}
 
@@ -239,6 +268,22 @@ def verify_resolver() -> dict:
 
 def main() -> int:
     _print(f"[{PLUGIN_NAME}] Plugin dir: {_HERE}")
+
+    # Subcommand dispatch comes FIRST, and it is read-only.
+    #
+    # `verify-resolver` used to run at the very END of the full health check,
+    # so the diagnostic that exists to explain a broken install had already
+    # (a) rewritten usr/settings.json, (b) rewritten plugin.yaml, and (c) paid
+    # a 45s cold stdio probe -- and then exited 0 unconditionally, so CI and
+    # ops could not trust the exit code at all. A diagnostic must not mutate
+    # the system it is diagnosing.
+    # Guard the index: the Plugins-UI runner imports this module and calls
+    # main() with no argv, so `_ARGV` can legitimately be empty.
+    if _ARGV and _ARGV[0] == "verify-resolver":
+        report = verify_resolver()
+        print(json.dumps(report, indent=1))
+        return 0 if report.get("ok") else 1
+
     ok_v22 = _check_v22_contract()
     ok_files = _check_files()
     ok_manifest = _check_manifest()
@@ -270,11 +315,8 @@ def main() -> int:
     _print("")
     _print(json.dumps(summary, indent=2, ensure_ascii=False))
     _print("")
-    # Subcommand dispatch. Guard the index: the Plugins-UI runner imports this
-    # module and calls main() with no argv, so `_ARGV` can legitimately be empty.
-    if _ARGV and _ARGV[0] == "verify-resolver":
-        print(json.dumps(verify_resolver(), indent=1))
-        return 0
+    # `verify-resolver` is dispatched at the TOP of main() -- see the comment
+    # there. Nothing to do here.
 
     if not ok_v22:
         _print(f"[{PLUGIN_NAME}] Health check FAILED — v2.2 contract check failed.")

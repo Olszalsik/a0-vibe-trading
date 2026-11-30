@@ -12,7 +12,7 @@
 function vibeTradingDashboard() {
   return {
     // ----- state -------------------------------------------------
-    loading: 0,
+    loading: false,
     activeTab: 'overview',
     statusMessage: '',
     tabs: [
@@ -35,7 +35,7 @@ function vibeTradingDashboard() {
     markets: {
       codesText: 'AAPL.US, 600519.SH',
       source: 'auto',
-      loading: 0,
+      loading: false,
       error: '',
       quotes: [],
       unresolved: []
@@ -43,13 +43,18 @@ function vibeTradingDashboard() {
 
     backtest: {
       runDir: '',
-      loading: 0,
+      // `force` bypasses the handler's TTL cache. The backtest cache key
+      // already fingerprints the run dir's contents, so a genuine re-run
+      // misses on its own; force is the manual escape hatch when it does not.
+      force: false,
+      loading: false,
       error: '',
-      result: null
+      result: null,
+      cached: false
     },
 
     patterns: {
-      loading: 0,
+      loading: false,
       error: '',
       result: null,
       cached: false
@@ -113,7 +118,7 @@ function vibeTradingDashboard() {
           this.statusMessage = 'Snapshot failed: ' + (res && res.error ? res.error : 'unknown error');
         }
       } finally {
-        this.loading = 0;
+        this.loading = false;
       }
     },
 
@@ -141,7 +146,7 @@ function vibeTradingDashboard() {
         }
         this.markets.quotes = this.normaliseQuotes(payload);
       } finally {
-        this.markets.loading = 0;
+        this.markets.loading = false;
       }
     },
 
@@ -153,15 +158,19 @@ function vibeTradingDashboard() {
       this.backtest.loading = true;
       this.backtest.error = '';
       try {
-        const res = await this.callApi('backtest', { run_dir: this.backtest.runDir });
+        const res = await this.callApi('backtest', {
+          run_dir: this.backtest.runDir,
+          force: !!this.backtest.force
+        });
         if (!res || !res.success) {
           this.backtest.error = (res && res.error) || 'backtest failed';
           this.backtest.result = null;
           return;
         }
         this.backtest.result = res.data || res.raw || null;
+        this.backtest.cached = !!res.cached;
       } finally {
-        this.backtest.loading = 0;
+        this.backtest.loading = false;
       }
     },
 
@@ -175,7 +184,10 @@ function vibeTradingDashboard() {
       this.patterns.error = '';
       this.patterns.result = null;
       try {
-        const res = await this.callApi('patterns', { run_dir: runDir });
+        const res = await this.callApi('patterns', {
+          run_dir: runDir,
+          force: !!this.backtest.force
+        });
         if (!res || !res.success) {
           this.patterns.error = (res && res.error) || 'pattern recognition failed';
           return;
@@ -183,7 +195,7 @@ function vibeTradingDashboard() {
         this.patterns.result = res.data || res.raw || null;
         this.patterns.cached = !!res.cached;
       } finally {
-        this.patterns.loading = 0;
+        this.patterns.loading = false;
       }
     },
 

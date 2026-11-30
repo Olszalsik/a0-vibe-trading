@@ -16,9 +16,8 @@ Single-quote string literals only (plugin-wide constraint).
 from __future__ import annotations
 
 import asyncio
-import json
+import importlib.util as _ilu
 import os
-import shutil
 import sys
 import time
 from typing import Any, Dict, List
@@ -28,16 +27,28 @@ from helpers.api import ApiHandler  # type: ignore
 
 PLUGIN_NAME = 'vibe_trading'
 PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if PLUGIN_ROOT not in sys.path:
-    sys.path.insert(0, PLUGIN_ROOT)
+_vt = sys.modules.get('vibe_trading_loader')
+if _vt is None:
+    _spec = _ilu.spec_from_file_location(
+        'vibe_trading_loader', os.path.join(PLUGIN_ROOT, 'vibe_trading_loader.py'))
+    _vt = _ilu.module_from_spec(_spec)
+    sys.modules['vibe_trading_loader'] = _vt
+    _spec.loader.exec_module(_vt)
 
 # Theme B: helpers.cache is the canonical TTL cache for the plugin.
 # NOTE: NOT `from helpers import cache` -- inside the A0 server the framework
 # helpers package shadows the plugin's, and its cache API is (area, key)-shaped
 # with no TTL. This plugin-root module is shadow-proof. See vibe_trading_cache.py.
-import vibe_trading_cache as _cache
+_cache = _vt.load('vibe_trading_cache')
 # Two-venv trap: shared canonical binary resolver (plugin root, shadow-proof).
-import vibe_trading_bin as _bin
+_bin = _vt.load('vibe_trading_bin')
+# Shared warm MCP session pool (plugin root, shadow-proof).
+_mcp = _vt.load('vibe_trading_mcp')
+
+# Bounded fan-out: this handler runs several concurrent health probes. The old
+# code used asyncio.gather over an unbounded list, so a large tool set opened
+# dozens of stdio servers at once and OOMed the container.
+_MAX_CONCURRENT_PROBES = 4
 
 
 _CACHE_NS = 'loader_health.probe'
@@ -62,38 +73,9 @@ _SYMBOL_PLAN: List[Dict[str, str]] = [
 
 
 async def _call_tool(cmd: str, name: str, arguments: Dict[str, Any], outer: float, inner: float) -> Dict[str, Any]:
-    try:
-        from mcp import ClientSession, StdioServerParameters
-        from mcp.client.stdio import stdio_client
-    except Exception as e:
-        return {'ok': False, 'error': 'mcp client not importable: ' + str(e)}
-
-    params = StdioServerParameters(command=cmd, args=[], env=None)
-
-    async def _run():
-        async with stdio_client(params) as (read, write):
-            async with ClientSession(read, write) as session:
-                await asyncio.wait_for(session.initialize(), timeout=_bin.MCP_INIT_TIMEOUT_S)
-                res = await asyncio.wait_for(session.call_tool(name, arguments), timeout=inner)
-                texts: List[str] = []
-                for item in (getattr(res, 'content', None) or []):
-                    txt = getattr(item, 'text', None)
-                    if txt is not None:
-                        texts.append(txt)
-                joined = '\n'.join(texts) if texts else ''
-                parsed: Any = None
-                try:
-                    parsed = json.loads(joined)
-                except Exception:
-                    parsed = None
-                if parsed is not None:
-                    return {'ok': True, 'data': parsed, 'raw': joined[:4000]}
-                return {'ok': True, 'raw': joined[:4000]}
-
-    try:
-        return await asyncio.wait_for(_run(), timeout=_bin.call_budget(outer, inner))
-    except Exception as e:
-        return {'ok': False, 'error': str(e)[:300]}
+    # Shared warm session pool -- no per-call server boot.
+    return await _mcp.call_tool(name, arguments, command=cmd, outer=outer,
+                               inner=inner, raw_limit=4000)
 
 
 async def _probe_one(cmd: str, plan: Dict[str, str]) -> Dict[str, Any]:
@@ -141,14 +123,14 @@ async def _probe_all(force: bool = False) -> Dict[str, Any]:
     if not force and cached_payload is not None:
         return {'cached': True, **cached_payload}
 
-    cmd = _bin.resolve_mcp_command()
+    cmd = _bin.resolve_mcp_command_async()
     if not cmd:
         out = {'mcp_available': False, 'error': 'vibe-trading-mcp not found; check mcp_command and the plugin install', 'results': []}
         _cache.set(_CACHE_NS, out, ttl=_CACHE_TTL_SECONDS)
         return out
 
     out: Dict[str, Any] = {'mcp_available': True, 'results': []}
-    sem = asyncio.Semaphore(4)
+    sem = asyncio.Semaphore(_MAX_CONCURRENT_PROBES)
 
     async def _guarded(plan: Dict[str, str]):
         async with sem:

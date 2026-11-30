@@ -31,8 +31,11 @@ Single-quote string literals only.
 
 from __future__ import annotations
 
+import asyncio
 import datetime
+import importlib.util as _ilu
 import json
+import logging
 import os
 import re
 import sys
@@ -44,9 +47,20 @@ from helpers.api import ApiHandler  # type: ignore
 
 
 PLUGIN_NAME = 'vibe_trading'
+# --- plugin-internal modules, resolved by ABSOLUTE PATH (AGENTS.md invariant 26)
+# The plugin root is deliberately NOT added to sys.path: nothing another plugin
+# installs can shadow these names, and no two call sites can end up with
+# different instances of the same module. See vibe_trading_loader.py.
 PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if PLUGIN_ROOT not in sys.path:
-    sys.path.insert(0, PLUGIN_ROOT)
+_vt = sys.modules.get('vibe_trading_loader')
+if _vt is None:
+    _spec = _ilu.spec_from_file_location(
+        'vibe_trading_loader', os.path.join(PLUGIN_ROOT, 'vibe_trading_loader.py'))
+    _vt = _ilu.module_from_spec(_spec)
+    sys.modules['vibe_trading_loader'] = _vt
+    _spec.loader.exec_module(_vt)
+
+log = logging.getLogger('vibe_trading.watch')
 
 # Runtime user data -- gitignored, never publish (see .gitignore).
 WATCH_FILE = os.path.join(PLUGIN_ROOT, 'watch_rules.json')
@@ -62,16 +76,42 @@ _ROW_KEYS = ('data', 'rows', 'bars', 'items', 'records')
 _rules_lock = threading.Lock()
 
 
+def _quarantine_corrupt(reason: str) -> None:
+    '''Move an unparseable watch_rules.json aside instead of silently resetting.
+
+    A corrupt file used to be treated as "no rules", so the next add() overwrote
+    it with a one-element list and the user's rules were gone with no trace.
+    Keep a timestamped copy for recovery and report the problem.
+    '''
+    stamp = datetime.datetime.now().strftime('%Y%m%dT%H%M%S')
+    dest = '{0}.corrupt-{1}'.format(WATCH_FILE, stamp)
+    try:
+        os.replace(WATCH_FILE, dest)
+    except OSError:
+        return
+    try:
+        with open(dest + '.why.txt', 'w', encoding='utf-8') as f:
+            f.write(reason + '\n')
+    except OSError:
+        pass
+    log.warning(
+        'vibe_trading: watch_rules.json was unreadable (%s); moved to %s',
+        reason, dest,
+    )
+
+
 def _read_watches() -> List[Dict[str, Any]]:
     try:
         with open(WATCH_FILE, 'r', encoding='utf-8') as f:
             data = json.load(f)
         if isinstance(data, list):
             return [w for w in data if isinstance(w, dict)]
-    except (FileNotFoundError, json.JSONDecodeError):
+    except FileNotFoundError:
         pass
-    except Exception:
-        pass
+    except json.JSONDecodeError as e:
+        _quarantine_corrupt('invalid JSON: ' + str(e))
+    except Exception as e:  # pragma: no cover - unreadable mount
+        _quarantine_corrupt('read failed: ' + str(e))
     return []
 
 
@@ -136,12 +176,6 @@ def extract_last_close(res: Dict[str, Any]) -> Optional[float]:
                         if isinstance(v2, (int, float)) and v2 > 0:
                             return float(v2)
 
-    if isinstance(data, dict) and not rows:
-        for symbol_rows in data.values():
-            if isinstance(symbol_rows, list):
-                rows = symbol_rows
-                break
-
     for row in reversed(rows):
         close = _row_close(row)
         if close is not None:
@@ -185,7 +219,8 @@ class Watch(ApiHandler):
         action = (input_data.get('action') or '').strip().lower()
 
         if action == 'list':
-            return {'success': True, 'watches': _read_watches()}
+            # Off-loop: this is a blocking open()/json.load() on the 9p mount.
+            return {'success': True, 'watches': await asyncio.to_thread(_read_watches)}
 
         if action == 'add':
             symbol = _clean_symbol(input_data.get('symbol'))
@@ -203,31 +238,50 @@ class Watch(ApiHandler):
             if threshold <= 0:
                 return {'success': False, 'error': 'threshold must be > 0'}
 
-            with _rules_lock:
-                watches = _read_watches()
-                rule = {
-                    'id': _new_id(),
-                    'symbol': symbol,
-                    'source': (input_data.get('source') or 'auto').strip() or 'auto',
-                    'condition': condition,
-                    'threshold': threshold,
-                    'note': str(input_data.get('note') or '')[:200],
-                    'created': time_now_iso(),
-                }
-                watches.append(rule)
-                if not _write_watches(watches):
-                    return {'success': False, 'error': 'could not write watch_rules.json'}
-            return {'success': True, 'watches': watches}
+            note = str(input_data.get('note') or '')[:200]
+            source = (input_data.get('source') or 'auto').strip() or 'auto'
+
+            def _add() -> Dict[str, Any]:
+                # The whole read-modify-write runs inside the lock AND inside a
+                # worker thread: it is blocking file I/O on the 9p mount, and
+                # holding the lock across it is what stops two concurrent adds
+                # from erasing each other's rule. See AGENTS.md invariant 23.
+                with _rules_lock:
+                    watches = _read_watches()
+                    watches.append({
+                        'id': _new_id(),
+                        'symbol': symbol,
+                        'source': source,
+                        'condition': condition,
+                        'threshold': threshold,
+                        'note': note,
+                        'created': time_now_iso(),
+                    })
+                    if not _write_watches(watches):
+                        return {'success': False, 'error': 'could not write watch_rules.json'}
+                    return {'success': True, 'watches': watches}
+
+            return await asyncio.to_thread(_add)
 
         if action == 'remove':
             rid = str(input_data.get('id') or '').strip()
-            with _rules_lock:
-                watches = _read_watches()
-                remaining = [w for w in watches if w.get('id') != rid]
-                if len(remaining) == len(watches):
-                    return {'success': False, 'error': 'no rule with id: ' + repr(rid)}
-                _write_watches(remaining)
-            return {'success': True, 'watches': remaining}
+
+            def _remove() -> Dict[str, Any]:
+                with _rules_lock:
+                    watches = _read_watches()
+                    remaining = [w for w in watches if w.get('id') != rid]
+                    if len(remaining) == len(watches):
+                        return {'success': False, 'error': 'no rule with id: ' + repr(rid)}
+                    # The write result was discarded, so a failed write (a
+                    # read-only or wedged 9p mount) reported success while
+                    # the rule was still on disk. The user would delete it
+                    # again, or assume it was gone and act on a stale alert.
+                    if not _write_watches(remaining):
+                        return {'success': False,
+                                'error': 'could not write watch_rules.json'}
+                    return {'success': True, 'watches': remaining}
+
+            return await asyncio.to_thread(_remove)
 
         if action == 'check':
             return await _check()
@@ -240,11 +294,19 @@ def _new_id() -> str:
 
 
 async def _check() -> Dict[str, Any]:
-    watches = _read_watches()
+    # Absolute-path import: the plugin root is not on sys.path, and
+    # `from api import dashboard` would resolve a *second* copy of that module
+    # (see vibe_trading_loader.py), defeating its shared quote cache.
+    _db = _vt.load('dashboard', 'api')  # reuse the cached quote path
+
+    # Read outside the lock (it is only a snapshot for evaluation), but do the
+    # last-triggered write INSIDE the lock and re-read the file there. The old
+    # code read once, awaited N quote round-trips, then wrote that stale list
+    # back -- so a rule added while the quotes were in flight was silently
+    # erased. Off-loop file I/O also keeps the 9p stat-wedge off the event loop.
+    watches = await asyncio.to_thread(_read_watches)
     if not watches:
         return {'success': True, 'checked_at': time_now_iso(), 'results': [], 'triggered': 0}
-
-    from api import dashboard as _db  # reuse the cached quote path
 
     results: List[Dict[str, Any]] = []
     for rule in watches:
@@ -252,14 +314,11 @@ async def _check() -> Dict[str, Any]:
         results.append(_evaluate(rule, res))
 
     # Stamp last-triggered state so the page can colour rules after a
-    # reload too. A storage failure never fails the request.
-    prev = sorted(w.get('id') for w in watches if w.get('last_triggered'))
-    now = sorted(r['id'] for r in results if r.get('triggered'))
-    if prev != now:
-        ids_now = set(now)
-        for w in watches:
-            w['last_triggered'] = w.get('id') in ids_now
-        _write_watches(watches)
+    # reload too. Re-read under the lock and merge onto the CURRENT file
+    # contents: a rule added mid-check is preserved. A storage failure never
+    # fails the request.
+    triggered_ids = {r['id'] for r in results if r.get('triggered')}
+    await asyncio.to_thread(_stamp_triggered, triggered_ids)
 
     return {
         'success': True,
@@ -267,3 +326,23 @@ async def _check() -> Dict[str, Any]:
         'results': results,
         'triggered': sum(1 for r in results if r.get('triggered')),
     }
+
+
+def _stamp_triggered(triggered_ids: set) -> None:
+    '''Merge the last-triggered flags back onto the on-disk rule set.
+
+    Must run under `_rules_lock`. Reads the file fresh (so rules added while
+    the check was running survive) and only rewrites when something changed.
+    '''
+    with _rules_lock:
+        current = _read_watches()
+        if not current:
+            return
+        changed = False
+        for w in current:
+            flag = w.get('id') in triggered_ids
+            if bool(w.get('last_triggered')) != flag:
+                w['last_triggered'] = flag
+                changed = True
+        if changed:
+            _write_watches(current)

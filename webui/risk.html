@@ -25,6 +25,7 @@ button { background: var(--vt-accent); color: white; border: none; border-radius
 button:disabled { opacity: 0.5; cursor: not-allowed; }
 a.back { color: var(--vt-accent); font-size: 12px; text-decoration: none; }
 .banner { padding: 16px 20px; border-radius: 10px; margin: 16px 0 24px; color: white; }
+.banner .tier-caveat { color: white; opacity: 0.92; font-size: 13px; margin: 8px 0 0; }
 .banner h2 { margin: 0 0 4px; font-size: 18px; }
 .banner p { margin: 0; opacity: 0.95; font-size: 14px; line-height: 1.5; }
 .card { background: var(--vt-card); border: 1px solid var(--vt-border); border-radius: 10px; padding: 16px 20px; margin: 12px 0; }
@@ -62,6 +63,12 @@ pre { background: #1a1f2c; color: #f0f2f7; padding: 12px; border-radius: 6px; ov
 <div class="banner" :style="'background:' + (state && state.banner_color || '#666')">
 <h2>Current risk tier: <span x-text="state ? state.risk_tier : '...'"></span></h2>
 <p x-text="state ? state.risk_tier_description : 'Loading...'" id="vt-tier-desc"></p>
+  <p class="tier-caveat" x-show="state && state.tier_is_advisory !== undefined && !state.order_placement_enabled">
+    The installed MCP server exposes <strong>no order-placement tool</strong>
+    (<span x-text="state ? ((state.order_placement_tools_exposed || []).length || '0 found') : '?'"></span>).
+    The tier above is an <strong>advisory label</strong> on the agent profile —
+    it does not enable trading that does not exist.
+  </p>
 </div>
 
 <!-- State card -->
@@ -73,7 +80,9 @@ pre { background: #1a1f2c; color: #f0f2f7; padding: 12px; border-radius: 6px; ov
 <tr><td>risk_tier</td><td><span class="badge" :class="'badge-' + (state ? state.risk_tier : 'research')" x-text="state ? state.risk_tier : '?'"></span></td></tr>
 <tr><td>is_research_default</td><td x-text="state ? String(state.is_research_default) : '?'"></td></tr>
 <tr><td>order_placement_enabled</td><td x-text="state ? String(state.order_placement_enabled) : '?'"></td></tr>
-<tr><td>live_order_enabled</td><td x-text="state ? String(state.live_order_enabled) : '?'"></td></tr>
+  <tr><td>live_order_enabled</td><td x-text="state ? String(state.live_order_enabled) : '?'"></td></tr>
+  <tr><td>tier_is_advisory</td><td x-text="state ? String(state.tier_is_advisory) : '?'"></td></tr>
+  <tr><td>order_placement_tools_exposed</td><td x-text="state ? ((state.order_placement_tools_exposed || []).length || 'none') : '?'"></td></tr>
 <tr><td>require_explicit_confirmation</td><td x-text="state ? String(state.require_explicit_confirmation) : '?'"></td></tr>
 <tr><td>cached</td><td><span class="badge badge-cached" x-text="state ? String(state.cached) : '?'"></span></td></tr>
 </table>

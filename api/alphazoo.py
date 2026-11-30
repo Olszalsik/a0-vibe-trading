@@ -22,10 +22,9 @@ Single-quote string literals only.
 
 from __future__ import annotations
 
-import asyncio
+import importlib.util as _ilu
 import json
 import os
-import shutil
 import sys
 import time
 from typing import Any, Dict, List
@@ -34,9 +33,16 @@ from helpers.api import ApiHandler  # type: ignore
 
 
 PLUGIN_NAME = 'vibe_trading'
+# --- plugin-internal modules, resolved by ABSOLUTE PATH (AGENTS.md invariant 26)
+# The plugin root is deliberately NOT added to sys.path; see vibe_trading_loader.py.
 PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if PLUGIN_ROOT not in sys.path:
-    sys.path.insert(0, PLUGIN_ROOT)
+_vt = sys.modules.get('vibe_trading_loader')
+if _vt is None:
+    _spec = _ilu.spec_from_file_location(
+        'vibe_trading_loader', os.path.join(PLUGIN_ROOT, 'vibe_trading_loader.py'))
+    _vt = _ilu.module_from_spec(_spec)
+    sys.modules['vibe_trading_loader'] = _vt
+    _spec.loader.exec_module(_vt)
 
 # Phase 4: bench result caching (24h TTL keyed by codes+date+sample_per_zoo).
 import hashlib
@@ -44,12 +50,28 @@ import hashlib
 # NOTE: NOT `from helpers import cache` -- inside the A0 server the framework
 # helpers package shadows the plugin's, and its cache API is (area, key)-shaped
 # with no TTL. This plugin-root module is shadow-proof. See vibe_trading_cache.py.
-import vibe_trading_cache as _cache
+_cache = _vt.load('vibe_trading_cache')
 # Two-venv trap: shared canonical binary resolver (plugin root, shadow-proof).
-import vibe_trading_bin as _bin
+_bin = _vt.load('vibe_trading_bin')
+# Shared warm MCP session pool. The bench used to spawn one server per
+# factor -- up to 15 sequential cold boots (~15 min) for a single click.
+_mcp = _vt.load('vibe_trading_mcp')
 
 _BENCH_NS = 'alphazoo.bench'
 _BENCH_TTL_SECONDS = 86400.0  # 24h
+
+# Hard bound on bench work. `sample_per_zoo` is user input, and the zoo
+# manifest has 4 zoos, so an unbounded value multiplied out to dozens of
+# factor_analysis calls. Cap it and say so in the response.
+_MAX_SAMPLE_PER_ZOO = 5
+
+
+def _coerce_int(value: Any, default: int, *, low: int, high: int) -> int:
+    try:
+        out = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(low, min(high, out))
 
 
 def _bench_cache_key(payload: Dict[str, Any]) -> str:
@@ -60,7 +82,10 @@ def _bench_cache_key(payload: Dict[str, Any]) -> str:
         'codes': sorted(codes),
         'start_date': str(payload.get('start_date') or '').strip(),
         'end_date': str(payload.get('end_date') or '').strip(),
-        'sample_per_zoo': int(payload.get('sample_per_zoo') or 3),
+        # Coerced, not raw: the key must not raise on a non-numeric body, and
+        # 'abc' and 3 must not produce two different cache entries.
+        'sample_per_zoo': _coerce_int(payload.get('sample_per_zoo'), 3,
+                                       low=1, high=_MAX_SAMPLE_PER_ZOO),
     }
     h = hashlib.sha256(json.dumps(key_data, sort_keys=True).encode('utf-8')).hexdigest()
     return _BENCH_NS + '|' + h[:16]
@@ -116,47 +141,20 @@ _MANIFEST = {
 
 
 async def _call_tool(cmd: str, name: str, arguments: Dict[str, Any], outer: float, inner: float) -> Dict[str, Any]:
-    try:
-        from mcp import ClientSession, StdioServerParameters
-        from mcp.client.stdio import stdio_client
-    except Exception as e:
-        return {'ok': False, 'error': 'mcp client not importable: ' + str(e)}
-
-    params = StdioServerParameters(command=cmd, args=[], env=None)
-
-    async def _run():
-        async with stdio_client(params) as (read, write):
-            async with ClientSession(read, write) as session:
-                await asyncio.wait_for(session.initialize(), timeout=_bin.MCP_INIT_TIMEOUT_S)
-                res = await asyncio.wait_for(session.call_tool(name, arguments), timeout=inner)
-                texts: List[str] = []
-                for item in (getattr(res, 'content', None) or []):
-                    txt = getattr(item, 'text', None)
-                    if txt is not None:
-                        texts.append(txt)
-                joined = '\n'.join(texts) if texts else ''
-                parsed: Any = None
-                try:
-                    parsed = json.loads(joined)
-                except Exception:
-                    parsed = None
-                if parsed is not None:
-                    return {'ok': True, 'data': parsed, 'raw': joined[:6000]}
-                return {'ok': True, 'raw': joined[:6000]}
-
-    try:
-        return await asyncio.wait_for(_run(), timeout=_bin.call_budget(outer, inner))
-    except Exception as e:
-        return {'ok': False, 'error': str(e)[:300]}
+    # Shared warm session pool -- one server for the whole bench run.
+    return await _mcp.call_tool(name, arguments, command=cmd, outer=outer,
+                               inner=inner, raw_limit=6000)
 
 
 async def _bench(payload: Dict[str, Any]) -> Dict[str, Any]:
     cache_k = _bench_cache_key(payload)
     hit = _cache.get(cache_k)
     if hit is not None:
-        return {'ok': True, 'cached': True, **hit}
+        # `cached` must be set AFTER the spread, otherwise the stored payload's
+        # own cached=False overwrites it and a cache hit reports cached: false.
+        return {**hit, 'ok': True, 'cached': True}
 
-    cmd = _bin.resolve_mcp_command()
+    cmd = _bin.resolve_mcp_command_async()
     if not cmd:
         return {'ok': False, 'error': 'vibe-trading-mcp not found; check mcp_command and the plugin install', 'rows': []}
 
@@ -168,7 +166,10 @@ async def _bench(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     end_date = payload.get('end_date') or time.strftime('%Y-%m-%d')
     start_date = payload.get('start_date') or time.strftime('%Y-%m-%d', time.gmtime(time.time() - 365 * 86400))
-    sample_per_zoo = int(payload.get('sample_per_zoo') or 3)
+    # Coerced and capped: a bad value used to raise here (HTTP 500) and a large
+    # one multiplied out across every zoo into an unbounded fan-out.
+    sample_per_zoo = _coerce_int(payload.get('sample_per_zoo'), 3,
+                                  low=1, high=_MAX_SAMPLE_PER_ZOO)
 
     rows: List[Dict[str, Any]] = []
     for zoo in _MANIFEST['zoos']:
@@ -204,9 +205,13 @@ async def _bench(payload: Dict[str, Any]) -> Dict[str, Any]:
                 'long_short_spread': spread,
             })
 
-    _cache.set(cache_k, {'rows': rows, 'cached': False}, ttl=_BENCH_TTL_SECONDS)
-
-    return {
+    # Build the payload ONCE, cache it, and return a copy. The stored value
+    # carries no `cached` key at all, so a hit cannot report `cached: false`
+    # (finding 17), and a hit returns the SAME fields as a miss -- the old code
+    # stored only {rows, cached} and dropped ok_count / fail_count /
+    # sample_per_zoo / window / codes, so the page lost its summary the moment
+    # the cache warmed.
+    payload = {
         'ok': True,
         'rows': rows,
         'ok_count': sum(1 for r in rows if r.get('ok')),
@@ -215,6 +220,8 @@ async def _bench(payload: Dict[str, Any]) -> Dict[str, Any]:
         'window': {'start': start_date, 'end': end_date},
         'codes': codes,
     }
+    _cache.set(cache_k, payload, ttl=_BENCH_TTL_SECONDS)
+    return {**payload, 'cached': False}
 
 
 class Alphazoo(ApiHandler):

@@ -17,10 +17,9 @@ Single-quote string literals only (plugin-wide constraint).
 
 from __future__ import annotations
 
-import asyncio
-import json
+import hashlib
+import importlib.util as _ilu
 import os
-import shutil
 import sys
 import time
 from typing import Any, Dict, List, Optional
@@ -30,13 +29,20 @@ from helpers.api import ApiHandler  # type: ignore
 
 PLUGIN_NAME = 'vibe_trading'
 PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if PLUGIN_ROOT not in sys.path:
-    sys.path.insert(0, PLUGIN_ROOT)
+_vt = sys.modules.get('vibe_trading_loader')
+if _vt is None:
+    _spec = _ilu.spec_from_file_location(
+        'vibe_trading_loader', os.path.join(PLUGIN_ROOT, 'vibe_trading_loader.py'))
+    _vt = _ilu.module_from_spec(_spec)
+    sys.modules['vibe_trading_loader'] = _vt
+    _spec.loader.exec_module(_vt)
 
 # Two-venv trap: shared canonical binary resolver (plugin root, shadow-proof).
 # Resolves the SAME absolute binary hooks.install() registers, instead of a
 # bare PATH lookup that picks the app venv. See vibe_trading_bin.py.
-import vibe_trading_bin as _bin
+_bin = _vt.load('vibe_trading_bin')
+# Shared warm MCP session pool (plugin root, shadow-proof).
+_mcp = _vt.load('vibe_trading_mcp')
 
 
 _LIST_TTL = 300.0
@@ -76,40 +82,10 @@ def _mcp_cmd() -> Optional[str]:
 
 
 async def _call_tool(cmd: str, name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
-    try:
-        from mcp import ClientSession, StdioServerParameters
-        from mcp.client.stdio import stdio_client
-    except Exception as e:
-        return {'ok': False, 'error': 'mcp client not importable: ' + str(e)}
-
-    params = StdioServerParameters(command=cmd, args=[], env=None)
-
-    async def _run():
-        async with stdio_client(params) as (read, write):
-            async with ClientSession(read, write) as session:
-                await asyncio.wait_for(session.initialize(), timeout=_INIT_TIMEOUT)
-                res = await asyncio.wait_for(
-                    session.call_tool(name, arguments), timeout=_INNER_TIMEOUT
-                )
-                texts: List[str] = []
-                for item in (getattr(res, 'content', None) or []):
-                    txt = getattr(item, 'text', None)
-                    if txt is not None:
-                        texts.append(txt)
-                joined = '\n'.join(texts) if texts else ''
-                parsed: Any = None
-                try:
-                    parsed = json.loads(joined)
-                except Exception:
-                    parsed = None
-                if parsed is not None:
-                    return {'ok': True, 'data': parsed, 'raw': joined[:6000]}
-                return {'ok': True, 'raw': joined[:6000]}
-
-    try:
-        return await asyncio.wait_for(_run(), timeout=_OUTER_TIMEOUT)
-    except Exception as e:
-        return {'ok': False, 'error': str(e)[:300]}
+    # Shared warm session pool -- no per-call server boot.
+    return await _mcp.call_tool(name, arguments, command=cmd,
+                               outer=_OUTER_TIMEOUT, inner=_INNER_TIMEOUT,
+                               raw_limit=6000)
 
 
 async def _list_skills() -> Dict[str, Any]:
@@ -212,7 +188,7 @@ class Skills(ApiHandler):
         # NOTE: NOT `from helpers import cache` -- inside the A0 server the framework
         # helpers package shadows the plugin's, and its cache API is (area, key)-shaped
         # with no TTL. This plugin-root module is shadow-proof. See vibe_trading_cache.py.
-        import vibe_trading_cache as _cache
+        _cache = _vt.load('vibe_trading_cache')  # absolute path; see vibe_trading_loader.py
 
         action = (payload or {}).get('action') or 'list'
         force = bool((payload or {}).get('force'))
@@ -240,10 +216,24 @@ class Skills(ApiHandler):
 
         if action == 'load':
             skill_name = (payload or {}).get('name') or ''
+            if not isinstance(skill_name, str):
+                return {'ok': False, 'error': 'name must be a string for action=load'}
             skill_name = skill_name.strip()
             if not skill_name:
                 return {'ok': False, 'error': 'name is required for action=load'}
-            cache_key = 'skills.load.' + skill_name
+            # The name is user input AND it becomes a cache key, so bound it.
+            # Without a length cap and a control-character check, an arbitrary
+            # caller could grow the in-process cache without limit and poison
+            # cache keys with newlines.
+            if len(skill_name) > 128:
+                return {'ok': False, 'error': 'name is too long (max 128 characters)'}
+            if any(ch in skill_name for ch in '\r\n\t\x00') or any(ord(ch) < 32 for ch in skill_name):
+                return {'ok': False, 'error': 'name contains control characters'}
+            # Hash rather than concatenate: a fixed-width key cannot be used to
+            # collide with another namespace, and the name never has to be
+            # escaped into the key space.
+            cache_key = 'skills.load.' + hashlib.sha256(
+                skill_name.encode('utf-8')).hexdigest()[:32]
             if not force:
                 hit = _cache.get(cache_key)
                 if hit is not None:
@@ -251,6 +241,7 @@ class Skills(ApiHandler):
                         'ok': True,
                         'action': 'load',
                         'cached': True,
+                        'name': skill_name,
                         'data': hit,
                     }
             body = await _load_skill(skill_name)

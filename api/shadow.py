@@ -27,9 +27,8 @@ Single-quote string literals only.
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
-import json
+import importlib.util as _ilu
 import os
 import sys
 import time
@@ -39,12 +38,23 @@ from helpers.api import ApiHandler  # type: ignore
 
 
 PLUGIN_NAME = 'vibe_trading'
+# --- plugin-internal modules, resolved by ABSOLUTE PATH (AGENTS.md invariant 26)
+# The plugin root is deliberately NOT added to sys.path: nothing another plugin
+# installs can shadow these names, and no two call sites can end up with
+# different instances of the same module. See vibe_trading_loader.py.
 PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if PLUGIN_ROOT not in sys.path:
-    sys.path.insert(0, PLUGIN_ROOT)
-
+_vt = sys.modules.get('vibe_trading_loader')
+if _vt is None:
+    _spec = _ilu.spec_from_file_location(
+        'vibe_trading_loader', os.path.join(PLUGIN_ROOT, 'vibe_trading_loader.py'))
+    _vt = _ilu.module_from_spec(_spec)
+    sys.modules['vibe_trading_loader'] = _vt
+    _spec.loader.exec_module(_vt)
 # Two-venv trap: shared canonical binary resolver (plugin root, shadow-proof).
-import vibe_trading_bin as _bin
+_bin = _vt.load('vibe_trading_bin')
+# Shared warm MCP session pool. The 5-step shadow loop used to spawn a
+# stdio_client per step -- 5 cold boots per run.
+_mcp = _vt.load('vibe_trading_mcp')
 
 
 _CACHE: Dict[str, Any] = {'fetched_at': 0.0, 'key': None, 'report': None}
@@ -52,42 +62,13 @@ _CACHE_TTL_SECONDS = 300.0
 
 
 async def _call_tool(cmd: str, name: str, arguments: Dict[str, Any], outer: float, inner: float) -> Dict[str, Any]:
-    try:
-        from mcp import ClientSession, StdioServerParameters
-        from mcp.client.stdio import stdio_client
-    except Exception as e:
-        return {'ok': False, 'error': 'mcp client not importable: ' + str(e)}
-
-    params = StdioServerParameters(command=cmd, args=[], env=None)
-
-    async def _run():
-        async with stdio_client(params) as (read, write):
-            async with ClientSession(read, write) as session:
-                await asyncio.wait_for(session.initialize(), timeout=_bin.MCP_INIT_TIMEOUT_S)
-                res = await asyncio.wait_for(session.call_tool(name, arguments), timeout=inner)
-                texts: List[str] = []
-                for item in (getattr(res, 'content', None) or []):
-                    txt = getattr(item, 'text', None)
-                    if txt is not None:
-                        texts.append(txt)
-                joined = '\n'.join(texts) if texts else ''
-                parsed: Any = None
-                try:
-                    parsed = json.loads(joined)
-                except Exception:
-                    parsed = None
-                if parsed is not None:
-                    return {'ok': True, 'data': parsed, 'raw': joined[:12000]}
-                return {'ok': True, 'raw': joined[:12000]}
-
-    try:
-        return await asyncio.wait_for(_run(), timeout=_bin.call_budget(outer, inner))
-    except Exception as e:
-        return {'ok': False, 'error': str(e)[:400]}
+    # Shared warm session pool -- one server for the whole 5-step loop.
+    return await _mcp.call_tool(name, arguments, command=cmd, outer=outer,
+                               inner=inner, raw_limit=12000)
 
 
 async def _run_loop(payload: Dict[str, Any]) -> Dict[str, Any]:
-    cmd = _bin.resolve_mcp_command()
+    cmd = _bin.resolve_mcp_command_async()
     if not cmd:
         return {'ok': False, 'error': 'vibe-trading-mcp not found; check mcp_command and package installation', 'steps': []}
 
@@ -97,19 +78,37 @@ async def _run_loop(payload: Dict[str, Any]) -> Dict[str, Any]:
     if not os.path.isfile(journal_path):
         return {'ok': False, 'error': 'journal file not found: ' + journal_path, 'steps': []}
 
-    min_support = int(payload.get('min_support') or 3)
-    max_rules = int(payload.get('max_rules') or 5)
+    # Coerced, never trusted: a non-numeric min_support/max_rules used to
+    # raise here and surface as an HTTP 500 instead of a clean error message.
+    try:
+        min_support = int(payload.get('min_support') or 3)
+    except (TypeError, ValueError):
+        return {'ok': False, 'error': 'min_support must be an integer', 'steps': []}
+    try:
+        max_rules = int(payload.get('max_rules') or 5)
+    except (TypeError, ValueError):
+        return {'ok': False, 'error': 'max_rules must be an integer', 'steps': []}
+    if min_support < 1:
+        return {'ok': False, 'error': 'min_support must be >= 1', 'steps': []}
+    if max_rules < 1:
+        return {'ok': False, 'error': 'max_rules must be >= 1', 'steps': []}
     markets = payload.get('markets') or ['china_a', 'hk', 'us', 'crypto']
     if isinstance(markets, str):
         markets = [m.strip() for m in markets.split(',') if m.strip()]
 
     # Key the run cache by the journal file's content hash: the same path with
     # new contents must miss, identical contents re-uploaded under a new name may hit.
-    try:
-        with open(journal_path, 'rb') as _jf:
-            journal_sha = hashlib.sha256(_jf.read()).hexdigest()[:16]
-    except OSError:
-        journal_sha = 'unreadable'
+    # Hashing reads the WHOLE file, so it goes to a worker thread: this is
+    # the 9p-backed mount, and a large journal read inline blocks the event
+    # loop (invariant 23).
+    def _hash_journal() -> str:
+        try:
+            with open(journal_path, 'rb') as _jf:
+                return hashlib.sha256(_jf.read()).hexdigest()[:16]
+        except OSError:
+            return 'unreadable'
+
+    journal_sha = await asyncio.to_thread(_hash_journal)
 
     cache_key = (journal_path, journal_sha, min_support, max_rules, ','.join(markets))
     now = time.time()
@@ -164,7 +163,8 @@ async def _run_loop(payload: Dict[str, Any]) -> Dict[str, Any]:
             'warning': 'no shadow_id returned -- earlier steps may have failed',
         }
         _CACHE['key'] = cache_key
-        _CACHE['fetched_at'] = now
+        # Stamp AFTER the loop returns; `now` was captured before it.
+        _CACHE['fetched_at'] = time.time()
         _CACHE['report'] = report
         return {'ok': False, 'cached': False, **report}
 
@@ -236,12 +236,81 @@ async def _run_loop(payload: Dict[str, Any]) -> Dict[str, Any]:
     }
 
     _CACHE['key'] = cache_key
-    _CACHE['fetched_at'] = now
+    # Stamp AFTER the 5-step loop returns, not from the `now` captured before
+    # it. The loop takes tens of seconds, so with a 300s TTL the old stamp was
+    # often already stale the instant it was written and the cache never hit.
+    _CACHE['fetched_at'] = time.time()
     _CACHE['report'] = report
     return {'ok': True, 'cached': False, **report}
 
 
 _REPORT_MAX_BYTES = 2 * 1024 * 1024
+
+# The only places a rendered shadow report may live. `_read_report_html` used
+# to accept ANY absolute path up to 2MB and return it to any API caller, so
+# `{"action": "report_html", "path": "/a0/usr/settings.json"}` served the whole
+# Agent Zero settings file -- API keys included -- back over the plugin API.
+# Reports are written by the upstream server, so the allow-list is the plugin
+# root plus the upstream state dir; anything else is refused.
+def _allowed_report_roots() -> List[str]:
+    roots = [
+        PLUGIN_ROOT,
+        os.path.join(os.path.expanduser('~'), '.vibe-trading'),
+    ]
+    out: List[str] = []
+    for root in roots:
+        try:
+            out.append(os.path.realpath(root))
+        except OSError:
+            continue
+    return out
+
+
+# Files inside an allowed root that must NEVER be served, however well the
+# path resolves. The plugin root is allow-listed wholesale, and
+# `config.json` is the one file there holding API tokens in cleartext
+# (see api/sync_mcp.py::ALLOWED_OVERRIDE_KEYS). Serving it as "report HTML"
+# would defeat the point of the confinement fix, even though the endpoint is
+# auth+CSRF gated. Deny by exact resolved path AND by basename, so a copy
+# under a different directory is still refused.
+_DENIED_REPORT_NAMES = frozenset({
+    'config.json',            # API tokens (tushare, finnhub, alphavantage, ...)
+    'default_config.yaml',    # reveals every key name and default
+    '.env',
+    'settings.json',
+    'watch_rules.json',
+})
+
+
+def _report_is_denied(real_path: str) -> bool:
+    try:
+        base = os.path.basename(real_path)
+        if base.lower() in _DENIED_REPORT_NAMES:
+            return True
+        # .env.* variants (e.g. .env.local)
+        if base.lower().startswith('.env.'):
+            return True
+    except (TypeError, ValueError):
+        return True
+    return False
+
+
+def _path_within_roots(path: str, roots: List[str]) -> bool:
+    '''True only when `path` really lives under one of `roots`.
+
+    realpath() first, so `..` segments, symlinks and `//` tricks cannot walk
+    out of the allowed roots.
+    '''
+    try:
+        real = os.path.realpath(path)
+    except OSError:
+        return False
+    for root in roots:
+        if real == root:
+            return True
+        if real.startswith(root.rstrip(os.sep) + os.sep):
+            return True
+    return False
 
 
 def _read_report_html(path: str) -> Dict[str, Any]:
@@ -250,6 +319,25 @@ def _read_report_html(path: str) -> Dict[str, Any]:
         return {'ok': False, 'error': 'path is required'}
     if not os.path.isabs(p):
         return {'ok': False, 'error': 'path must be absolute'}
+    roots = _allowed_report_roots()
+    if not _path_within_roots(p, roots):
+        return {
+            'ok': False,
+            'error': 'path is outside the allowed report directories',
+            'allowed_roots': roots,
+        }
+    # Deny-list applies to the RESOLVED path, so `..` and symlinks cannot be
+    # used to slip past it.
+    try:
+        resolved = os.path.realpath(p)
+    except OSError:
+        return {'ok': False, 'error': 'path could not be resolved'}
+    if _report_is_denied(resolved):
+        return {
+            'ok': False,
+            'error': 'this file is never served as a report (it holds '
+                     'credentials or plugin configuration)',
+        }
     if not os.path.isfile(p):
         return {'ok': False, 'error': 'report file not found: ' + p}
     try:
@@ -270,7 +358,14 @@ class Shadow(ApiHandler):
     async def process(self, input_data: Dict[str, Any], request) -> Dict[str, Any]:
         action = str(input_data.get('action') or 'run_loop').strip().lower()
         if action == 'report_html':
-            return {'success': True, 'action': action, **_read_report_html(str(input_data.get('path') or ''))}
+            # _read_report_html does realpath/isfile/getsize plus a read of up
+            # to 2MB, on the 9p-backed plugin root. Off the event loop.
+            return {
+                'success': True,
+                'action': action,
+                **await asyncio.to_thread(
+                    _read_report_html, str(input_data.get('path') or '')),
+            }
 
         if action != 'run_loop':
             return {'success': False, 'error': "unknown action: '" + action + "' (expected 'run_loop' or 'report_html')"}

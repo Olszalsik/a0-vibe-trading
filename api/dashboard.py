@@ -34,30 +34,40 @@ Single-quote string literals only (plugin-wide constraint).
 
 from __future__ import annotations
 
-import asyncio
+import importlib.util as _ilu
 import json
 import os
-import shutil
 import sys
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 from helpers.api import ApiHandler  # type: ignore
 
 
 PLUGIN_NAME = 'vibe_trading'
+# --- plugin-internal modules, resolved by ABSOLUTE PATH (AGENTS.md invariant 26)
+# The plugin root is deliberately NOT added to sys.path: nothing another plugin
+# installs can shadow these names, and no two call sites can end up with
+# different instances of the same module. See vibe_trading_loader.py.
 PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if PLUGIN_ROOT not in sys.path:
-    sys.path.insert(0, PLUGIN_ROOT)
-
+_vt = sys.modules.get('vibe_trading_loader')
+if _vt is None:
+    _spec = _ilu.spec_from_file_location(
+        'vibe_trading_loader', os.path.join(PLUGIN_ROOT, 'vibe_trading_loader.py'))
+    _vt = _ilu.module_from_spec(_spec)
+    sys.modules['vibe_trading_loader'] = _vt
+    _spec.loader.exec_module(_vt)
 # Theme B: replaced inline dict caches with the shared helpers.cache module.
 # Per-action TTL preserved. helpers.cache is thread-safe.
 # NOTE: NOT `from helpers import cache` -- inside the A0 server the framework
 # helpers package shadows the plugin's, and its cache API is (area, key)-shaped
 # with no TTL. This plugin-root module is shadow-proof. See vibe_trading_cache.py.
-import vibe_trading_cache as _cache
+_cache = _vt.load('vibe_trading_cache')
 # Two-venv trap: shared canonical binary resolver (plugin root, shadow-proof).
-import vibe_trading_bin as _bin
+_bin = _vt.load('vibe_trading_bin')
+# Shared warm MCP session pool. The dashboard is the busiest caller, so it gains
+# most from not re-paying the 8-25s server cold start on every request.
+_mcp = _vt.load('vibe_trading_mcp')
 
 _QUOTE_NS = 'dashboard.quote'
 _QUOTE_TTL_SECONDS = 5.0
@@ -78,6 +88,19 @@ _PATTERNS_NS = 'dashboard.patterns'
 _PATTERNS_TTL_SECONDS = 1800.0  # 30min -- patterns derive from stored OHLCV CSVs
 
 
+def _coerce_int(value: Any, default: int, *, low: int = 1, high: int = 10000) -> int:
+    '''Never let a bad request body become an HTTP 500.
+
+    `int(payload.get('top_n'))` raised ValueError on a string like "abc" or
+    None, which surfaced as an unhandled 500 instead of a 200 with an error.
+    '''
+    try:
+        out = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(low, min(high, out))
+
+
 def _factor_cache_key(payload: Dict[str, Any]) -> str:
     key_data = {
         'codes': sorted(payload.get('codes') or []),
@@ -85,8 +108,8 @@ def _factor_cache_key(payload: Dict[str, Any]) -> str:
         'start_date': str(payload.get('start_date') or '').strip(),
         'end_date': str(payload.get('end_date') or '').strip(),
         'source': str(payload.get('source') or 'auto').strip(),
-        'top_n': int(payload.get('top_n') or 10),
-        'bottom_n': int(payload.get('bottom_n') or 10),
+        'top_n': _coerce_int(payload.get('top_n'), 10, low=1, high=1000),
+        'bottom_n': _coerce_int(payload.get('bottom_n'), 10, low=1, high=1000),
     }
     h = hashlib.sha256(json.dumps(key_data, sort_keys=True).encode('utf-8')).hexdigest()
     return _FACTOR_NS + '|' + h[:16]
@@ -101,46 +124,14 @@ def _resolve_mcp_cmd() -> Optional[str]:
 
 
 async def _call_tool(cmd: str, name: str, arguments: Dict[str, Any], outer_timeout: float = 30.0, inner_timeout: float = 25.0) -> Dict[str, Any]:
-    outer_timeout = _bin.call_budget(outer_timeout, inner_timeout)
-    try:
-        from mcp import ClientSession, StdioServerParameters
-        from mcp.client.stdio import stdio_client
-    except Exception as e:
-        return {'ok': False, 'error': f'mcp client not importable: {e}'}
-
-    params = StdioServerParameters(command=cmd, args=[], env=None)
-
-    async def _run():
-        async with stdio_client(params) as (read, write):
-            async with ClientSession(read, write) as session:
-                # Cold start of the upstream server is 8-25s (AGENTS.md
-                # invariant 1). This was 10s, which LOST that race on every
-                # dashboard action right after an A0 restart. Same 25s
-                # initialize budget as api/tools.py.
-                await asyncio.wait_for(session.initialize(), timeout=_bin.MCP_INIT_TIMEOUT_S)
-                res = await asyncio.wait_for(session.call_tool(name, arguments), timeout=inner_timeout)
-                payload = getattr(res, 'content', None)
-                if payload is None:
-                    return {'ok': True, 'raw': str(res)[:2000]}
-                texts: List[str] = []
-                for item in payload:
-                    txt = getattr(item, 'text', None)
-                    if txt is not None:
-                        texts.append(txt)
-                joined = '\n'.join(texts) if texts else str(payload)
-                parsed: Any = None
-                try:
-                    parsed = json.loads(joined)
-                except Exception:
-                    parsed = None
-                if parsed is not None:
-                    return {'ok': True, 'data': parsed}
-                return {'ok': True, 'raw': joined[:8000]}
-
-    try:
-        return await asyncio.wait_for(_run(), timeout=outer_timeout)
-    except Exception as e:
-        return {'ok': False, 'error': str(e)[:300]}
+    # Shared warm session pool: no per-call stdio_client, so the 8-25s server
+    # cold start is paid once for the whole process, not once per dashboard
+    # action. `inner` bounds the tool call; the pool stretches `outer` by
+    # call_budget() so the first call after a restart can still boot (AGENTS.md
+    # invariant 19).
+    return await _mcp.call_tool(name, arguments, command=cmd,
+                               outer=outer_timeout, inner=inner_timeout,
+                               raw_limit=8000)
 
 
 def _quote_cache_key(codes: List[str], source: str) -> str:
@@ -180,21 +171,69 @@ async def _quote(codes: List[str], source: str = 'auto') -> Dict[str, Any]:
     return res
 
 
-async def _backtest(run_dir: str) -> Dict[str, Any]:
+async def _run_dir_stamp(run_dir: str) -> str:
+    '''Content fingerprint of a backtest run directory.
+
+    The backtest cache is keyed by run_dir alone with a 24h TTL, so re-running
+    a strategy into the same directory kept serving the OLD metrics for up to a
+    day. Folding the newest mtime/size of the directory tree into the key means
+    a re-run (which rewrites config.json / code/ / artifacts/) misses the cache
+    immediately, while a genuinely unchanged run still hits it.
+
+    Runs in a worker thread. This is a recursive os.walk that stats EVERY
+    file, and it runs BEFORE the cache lookup -- so even a cache HIT paid for
+    the whole walk. A backtest run directory holds artifacts/ohlcv_*.csv plus
+    per-run outputs, and directory enumeration plus stat storms are exactly
+    what wedges this host's 9p mount; inline that is invariant 23 (one
+    dashboard click stalls every chat turn for the duration).
+    '''
+    def _stamp() -> str:
+        newest = 0.0
+        size = 0
+        try:
+            for root, _dirs, files in os.walk(run_dir):
+                for name in files:
+                    path = os.path.join(root, name)
+                    try:
+                        st = os.stat(path)
+                    except OSError:
+                        continue
+                    newest = max(newest, st.st_mtime)
+                    size += st.st_size
+        except OSError:
+            return 'nostamp'
+        return '{0:.3f}-{1}'.format(newest, size)
+
+    try:
+        return await asyncio.to_thread(_stamp)
+    except Exception:
+        return 'nostamp'
+
+
+async def _backtest(run_dir: str, force: bool = False) -> Dict[str, Any]:
     cmd = _resolve_mcp_cmd()
     if not cmd:
         return {'ok': False, 'error': 'vibe-trading-mcp not found; check mcp_command and the plugin install'}
-    cache_k = _BACKTEST_NS + '|' + run_dir
-    hit = _cache.get(cache_k)
-    if hit is not None:
-        return {'ok': True, 'cached': True, **hit}
+    run_dir = (run_dir or '').strip()
+    if not run_dir:
+        return {'ok': False, 'error': 'run_dir is required for action=backtest'}
+    stamp = await _run_dir_stamp(run_dir)
+    cache_k = _BACKTEST_NS + '|' + run_dir + '|' + stamp
+    if not force:
+        hit = _cache.get(cache_k)
+        if hit is not None:
+            # `cached` is written LAST on purpose. Storing `res` and then
+            # stamping `res['cached'] = False` mutated the very dict held in
+            # the cache, so this hit path returned `cached: false` -- the exact
+            # bug finding 17 was raised for in alphazoo.
+            return {**hit, 'ok': True, 'cached': True}
     res = await _call_tool(cmd, 'backtest', {'run_dir': run_dir}, outer_timeout=120.0, inner_timeout=110.0)
-    if res.get('ok') and not res.get('cached'):
+    if res.get('ok'):
         _cache.set(cache_k, res, ttl=_BACKTEST_TTL_SECONDS)
-    return res
+    return {**res, 'cached': False}
 
 
-async def _patterns(run_dir: str) -> Dict[str, Any]:
+async def _patterns(run_dir: str, force: bool = False) -> Dict[str, Any]:
     """Chart-pattern detection over a backtest run's OHLCV artifacts.
 
     Upstream `pattern_recognition` reads run_dir/artifacts/ohlcv_*.csv, so
@@ -207,9 +246,15 @@ async def _patterns(run_dir: str) -> Dict[str, Any]:
     if not cmd:
         return {'ok': False, 'error': 'vibe-trading-mcp not found; check mcp_command and the plugin install'}
     # Older upstream builds (< 0.1.10) lack the tool; surface a clear message.
+    # Absolute-path load, NOT `from api.tools import _get_tools`: the plugin
+    # root is deliberately not on sys.path (see vibe_trading_loader.py), so
+    # that form either raised ModuleNotFoundError or -- once some other
+    # extension had put the root on sys.path -- imported a SECOND copy of
+    # tools.py under a different key, with its own _CACHE and _CACHE_LOCK.
+    # This is the same double-instance hazard the loader exists to prevent.
     try:
-        from api.tools import _get_tools
-        tools_res = await _get_tools(force=False)
+        _api_tools = _vt.load('tools', 'api')
+        tools_res = await _api_tools._get_tools(force=False)
         names = tools_res.get('tools') or []
         if names and 'pattern_recognition' not in names:
             return {
@@ -220,10 +265,12 @@ async def _patterns(run_dir: str) -> Dict[str, Any]:
     except Exception:
         pass  # probe is best-effort; the direct call will error if the tool is missing
 
-    cache_k = _PATTERNS_NS + '|' + run_dir
-    hit = _cache.get(cache_k)
-    if hit is not None:
-        return {'ok': True, 'cached': True, **hit}
+    stamp = await _run_dir_stamp(run_dir)
+    cache_k = _PATTERNS_NS + '|' + run_dir + '|' + stamp
+    if not force:
+        hit = _cache.get(cache_k)
+        if hit is not None:
+            return {'ok': True, 'cached': True, **hit}
     res = await _call_tool(cmd, 'pattern_recognition', {'run_dir': run_dir}, outer_timeout=90.0, inner_timeout=80.0)
     if res.get('ok'):
         _cache.set(cache_k, {'data': res.get('data', res.get('raw'))}, ttl=_PATTERNS_TTL_SECONDS)
@@ -244,8 +291,8 @@ async def _factor(payload: Dict[str, Any]) -> Dict[str, Any]:
         'start_date': payload.get('start_date') or '',
         'end_date': payload.get('end_date') or '',
         'source': payload.get('source') or 'auto',
-        'top_n': int(payload.get('top_n') or 10),
-        'bottom_n': int(payload.get('bottom_n') or 10),
+        'top_n': _coerce_int(payload.get('top_n'), 10, low=1, high=1000),
+        'bottom_n': _coerce_int(payload.get('bottom_n'), 10, low=1, high=1000),
     }
     cache_k = _factor_cache_key(payload)
     hit = _cache.get(cache_k)
@@ -265,14 +312,14 @@ async def _snapshot(force: bool = False) -> Dict[str, Any]:
 
     out: Dict[str, Any] = {}
     try:
-        import hooks  # type: ignore  # local plugin import
-        out['stats'] = hooks.self_check()
+        _hooks = _vt.load('hooks')  # absolute path; see vibe_trading_loader.py
+        out['stats'] = _hooks.self_check()
     except Exception as e:
         out['stats'] = {'error': f'hooks.self_check failed: {e}'}
 
-    from api.tools import _get_tools  # type: ignore  # reuse cache
     try:
-        t = await _get_tools(force=force)
+        _api_tools = _vt.load('tools', 'api')  # absolute path; see vibe_trading_loader.py
+        t = await _api_tools._get_tools(force=force)
         out['tools'] = {
             'names': t.get('tools', []),
             'count': len(t.get('tools', [])),
@@ -290,7 +337,7 @@ class Dashboard(ApiHandler):
     async def process(self, input_data: Dict[str, Any], request) -> Dict[str, Any]:
         action = (input_data.get('action') or '').strip().lower()
         if not action:
-            return {'success': False, 'error': "missing 'action' in body (one of: snapshot, quote, backtest, factor)"}
+            return {'success': False, 'error': "missing 'action' in body (one of: snapshot, quote, backtest, patterns, factor)"}
 
         if action == 'snapshot':
             force = bool(input_data.get('force', False))
@@ -311,12 +358,15 @@ class Dashboard(ApiHandler):
 
         if action == 'backtest':
             run_dir = input_data.get('run_dir') or ''
-            res = await _backtest(run_dir=run_dir)
+            # force=true re-runs even when the run_dir fingerprint is unchanged,
+            # so the user is never stuck on stale metrics for 24h.
+            res = await _backtest(run_dir=run_dir, force=bool(input_data.get('force', False)))
             ok = bool(res.get('ok'))
             return {'success': ok, 'action': action, **res}
 
         if action == 'patterns':
-            res = await _patterns(input_data.get('run_dir') or '')
+            res = await _patterns(input_data.get('run_dir') or '',
+                                  force=bool(input_data.get('force', False)))
             ok = bool(res.get('ok'))
             return {'success': ok, 'action': action, **res}
 

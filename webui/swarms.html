@@ -113,11 +113,11 @@ function swarmsPage() {
     statusMessage: '',
     runResult: null,
     runs: [],
-    runsLoading: 0,
+    runsloading: false,
     runsWorking: 0,
     runsError: '',
     detail: { runId: '', body: '', loading: '' },
-    start: { waitSeconds: 60, only: 0, loading: 0 },
+    start: { waitSeconds: 60, only: 0, loading: false },
     // --- run-manager helpers (upstream run shape varies; probe defensively)
     runIdOf: function(run) { return String((run && (run.run_id || run.id || run.name)) || '?'); },
     runField: function(run, keys, fb) {
@@ -166,16 +166,16 @@ function swarmsPage() {
       if (!this.selected) return;
       var missing = (this.selected.required_variables || []).filter(function(v) { return !self.variables[v]; });
       if (missing.length) { this.statusMessage = 'Missing required: ' + missing.join(', '); return; }
-      this.start.loading = 1;
+      this.start.loading = true;
       this.callApi('start_run', {
         preset_name: this.selected.name,
         variables: this.variables,
         wait_seconds: this.start.waitSeconds,
         start_only: this.start.only,
       }).then(function(res) {
-        if (!res || !res.success) { self.statusMessage = 'Run failed: ' + ((res && res.error) || 'unknown'); self.start.loading = 0; return; }
+        if (!res || !res.success) { self.statusMessage = 'Run failed: ' + ((res && res.error) || 'unknown'); self.start.loading = false; return; }
         self.runResult = (res && res.data) || res;
-        self.start.loading = 0;
+        self.start.loading = false;
       });
     },
     loadRun: function(runId) {
@@ -188,10 +188,10 @@ function swarmsPage() {
     },
     loadRuns: function() {
       var self = this;
-      this.runsLoading = 1;
+      this.runsLoading = true;
       this.runsError = '';
       this.callApi('list_runs', { limit: 25 }).then(function(res) {
-        self.runsLoading = 0;
+        self.runsLoading = false;
         if (!res || !res.success) {
           self.runsError = 'Runs unavailable: ' + ((res && res.error) || 'unknown') + ' (needs the swarm run-history tools on the live MCP server)';
           return;

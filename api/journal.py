@@ -27,24 +27,36 @@ Single-quote string literals only.
 from __future__ import annotations
 
 import asyncio
+import importlib.util as _ilu
 import json
 import os
-import shutil
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 
 from helpers.api import ApiHandler  # type: ignore
 
 
 PLUGIN_NAME = 'vibe_trading'
+# --- plugin-internal modules, resolved by ABSOLUTE PATH (AGENTS.md invariant 26)
+# The plugin root is deliberately NOT added to sys.path: nothing another plugin
+# installs can shadow these names, and no two call sites can end up with
+# different instances of the same module. See vibe_trading_loader.py.
 PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if PLUGIN_ROOT not in sys.path:
-    sys.path.insert(0, PLUGIN_ROOT)
+_vt = sys.modules.get('vibe_trading_loader')
+if _vt is None:
+    _spec = _ilu.spec_from_file_location(
+        'vibe_trading_loader', os.path.join(PLUGIN_ROOT, 'vibe_trading_loader.py'))
+    _vt = _ilu.module_from_spec(_spec)
+    sys.modules['vibe_trading_loader'] = _vt
+    _spec.loader.exec_module(_vt)
+# Two-venv trap: shared canonical binary resolver (plugin root, shadow-proof).
+# Also the canonical EFFECTIVE-CONFIG merge (defaults overlaid by config.json).
+_bin = _vt.load('vibe_trading_bin')
 
 # NOTE: NOT `from helpers import cache` -- inside the A0 server the framework
 # helpers package shadows the plugin's, and its cache API is (area, key)-shaped
 # with no TTL. This plugin-root module is shadow-proof. See vibe_trading_cache.py.
-import vibe_trading_cache as _cache
+_cache = _vt.load('vibe_trading_cache')
 
 # Theme B (Phase 7): TTL-cached read-only responses.
 _SUMMARY_NS = 'journal.summary'
@@ -61,31 +73,24 @@ TRANSITIONS_LOG = os.path.join(PLUGIN_ROOT, 'journal_transitions.jsonl')
 
 
 def _read_user_journal_path() -> str:
-    cfg_path = os.path.join(PLUGIN_ROOT, 'config.json')
-    if not os.path.exists(cfg_path):
-        cfg_path = os.path.join(PLUGIN_ROOT, 'default_config.yaml')
-    try:
-        import yaml
-        with open(cfg_path, 'r', encoding='utf-8') as f:
-            data = yaml.safe_load(f) or {}
-        j = data.get('trade_journal_path') or data.get('journal_path') or ''
-        return str(j) if j else ''
-    except Exception:
-        return ''
+    '''Effective `trade_journal_path` (defaults overlaid by config.json).
+
+    This used to read config.json if it existed and default_config.yaml only
+    otherwise -- an XOR, not a merge -- so with both files present the
+    default was never consulted and a key set only in the defaults was
+    invisible. `_bin.effective_config()` is the canonical merge
+    (same precedence as hooks._merge_configs) and is what risk_guard already
+    uses, so both handlers now agree.
+    '''
+    cfg = _bin.effective_config()
+    j = cfg.get('trade_journal_path') or cfg.get('journal_path') or ''
+    return str(j) if j else ''
 
 
 def _auto_load_uploads() -> bool:
-    """Phase 9: auto_load_uploads from config (default True)."""
-    cfg_path = os.path.join(PLUGIN_ROOT, 'config.json')
-    if not os.path.exists(cfg_path):
-        cfg_path = os.path.join(PLUGIN_ROOT, 'default_config.yaml')
-    try:
-        import yaml
-        with open(cfg_path, 'r', encoding='utf-8') as f:
-            data = yaml.safe_load(f) or {}
-        return bool(data.get('auto_load_uploads', True))
-    except Exception:
-        return True
+    '''Phase 9: auto_load_uploads from the effective config (default True).'''
+    cfg = _bin.effective_config()
+    return bool(cfg.get('auto_load_uploads', True))
 
 
 def _latest_upload() -> str:
@@ -162,6 +167,41 @@ def _demo_journal_rows() -> List[Dict[str, Any]]:
     ]
 
 
+def _to_float(value: Any, default: float = 0.0) -> float:
+    '''Coerce a CSV cell to float without ever raising.
+
+    A user-uploaded journal CSV is arbitrary text: `float(r['pnl_pct'])`
+    raised ValueError on an empty cell or a stray "%" and turned the whole
+    Journal page into an HTTP 500.
+    '''
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value or '').strip().replace(',', '').replace('%', '').replace('$', '')
+    if not text:
+        return default
+    try:
+        return float(text)
+    except (TypeError, ValueError):
+        return default
+
+
+def _median(sorted_values: List[float]) -> float:
+    '''True median: the mean of the two middle values for an even count.
+
+    `sorted[len // 2]` silently returned the UPPER middle value for even row
+    counts, so a 10-trade journal reported the median of 9 trades.
+    '''
+    n = len(sorted_values)
+    if n == 0:
+        return 0.0
+    mid = n // 2
+    if n % 2:
+        return sorted_values[mid]
+    return (sorted_values[mid - 1] + sorted_values[mid]) / 2.0
+
+
 def _summary_from_rows(rows: List[Dict[str, Any]], is_demo: bool = False) -> Dict[str, Any]:
     if not rows:
         return {
@@ -169,16 +209,16 @@ def _summary_from_rows(rows: List[Dict[str, Any]], is_demo: bool = False) -> Dic
             'pnl_pct_median': 0.0, 'holding_days_avg': 0.0, 'best_symbol': None,
             'worst_symbol': None, 'markets': [], 'note': 'no rows to summarize',
         }
-    pnls = sorted([float(r.get('pnl_pct', 0.0) or 0.0) for r in rows])
+    pnls = sorted([_to_float(r.get('pnl_pct')) for r in rows])
     wins = sum(1 for p in pnls if p > 0)
     avg_pnl = sum(pnls) / len(pnls) if pnls else 0.0
-    mid = pnls[len(pnls) // 2] if pnls else 0.0
-    holds = [float(r.get('holding_days', 0) or 0) for r in rows]
+    mid = _median(pnls)
+    holds = [_to_float(r.get('holding_days')) for r in rows]
     avg_hold = sum(holds) / len(holds) if holds else 0.0
     by_sym: Dict[str, List[float]] = {}
     for r in rows:
         s = str(r.get('symbol') or '?')
-        by_sym.setdefault(s, []).append(float(r.get('pnl_pct', 0) or 0))
+        by_sym.setdefault(s, []).append(_to_float(r.get('pnl_pct')))
     avg_by_sym = {k: sum(v) / len(v) for k, v in by_sym.items()}
     best = max(avg_by_sym.items(), key=lambda kv: kv[1]) if avg_by_sym else (None, 0.0)
     worst = min(avg_by_sym.items(), key=lambda kv: kv[1]) if avg_by_sym else (None, 0.0)
@@ -199,10 +239,12 @@ def _summary_from_rows(rows: List[Dict[str, Any]], is_demo: bool = False) -> Dic
 def _behaviors_from_rows(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     if not rows:
         return {'severity': 'no_data', 'behaviors': []}
-    wins = [r for r in rows if (r.get('pnl_pct') or 0) > 0]
-    losses = [r for r in rows if (r.get('pnl_pct') or 0) <= 0]
-    avg_win_hold = sum(float(r.get('holding_days', 0) or 0) for r in wins) / len(wins) if wins else 0.0
-    avg_loss_hold = sum(float(r.get('holding_days', 0) or 0) for r in losses) / len(losses) if losses else 0.0
+    # `_to_float`, not a bare `r.get('pnl_pct') or 0 > 0`: a CSV cell holding
+    # a string compared against 0 raised TypeError in Python 3.
+    wins = [r for r in rows if _to_float(r.get('pnl_pct')) > 0]
+    losses = [r for r in rows if _to_float(r.get('pnl_pct')) <= 0]
+    avg_win_hold = sum(_to_float(r.get('holding_days')) for r in wins) / len(wins) if wins else 0.0
+    avg_loss_hold = sum(_to_float(r.get('holding_days')) for r in losses) / len(losses) if losses else 0.0
     disp_off = avg_loss_hold > avg_win_hold + 1.0
     total = len(rows)
     by_week: Dict[str, int] = {}
@@ -273,16 +315,20 @@ def _append_transition(entry: Dict[str, Any]) -> Tuple[bool, str]:
 class JournalHandler(ApiHandler):
     async def process(self, input: Dict[str, Any], request: Dict[str, Any]) -> Dict[str, Any]:
         action = str(input.get('action', 'summary')).strip().lower()
+        # Every action below reads or writes a state file under the plugin root
+        # on the 9p mount this host is known to wedge. Run them off the event
+        # loop so one stalled read cannot freeze every open chat.
+        # See AGENTS.md invariant 23.
         if action == 'summary':
-            return self._summary()
+            return await asyncio.to_thread(self._summary)
         if action == 'behaviors':
-            return self._behaviors()
+            return await asyncio.to_thread(self._behaviors)
         if action == 'entries':
-            return self._entries(input)
+            return await asyncio.to_thread(self._entries, input)
         if action == 'transitions':
-            return self._transitions()
+            return await asyncio.to_thread(self._transitions)
         if action == 'log_transition':
-            return self._log_transition(input)
+            return await asyncio.to_thread(self._log_transition, input)
         return {'ok': False, 'error': 'unknown action: ' + action}
 
     def _summary(self) -> Dict[str, Any]:
@@ -306,14 +352,19 @@ class JournalHandler(ApiHandler):
         return payload
 
     def _entries(self, input: Dict[str, Any]) -> Dict[str, Any]:
-        cache_key = _ENTRIES_NS + '|max=' + str(input.get('max_rows', 20))
+        try:
+            max_rows = int(input.get('max_rows', 20) or 20)
+        except (TypeError, ValueError):
+            max_rows = 20
+        max_rows = max(1, min(1000, max_rows))
+        # Coerce FIRST, then key. The key used the raw input, so an arbitrary
+        # caller string became an arbitrary cache key (unbounded cardinality
+        # against a 30s TTL) and the cache could serve a response built for a
+        # different limit than the one the caller asked for.
+        cache_key = _ENTRIES_NS + '|max=' + str(max_rows)
         cached = _cache.get(cache_key)
         if cached is not None and isinstance(cached, dict):
             return {**cached, 'cached': True}
-        try:
-            max_rows = int(input.get('max_rows', 20) or 20)
-        except Exception:
-            max_rows = 20
         rows, source, source_file = _resolve_journal_rows()
         sliced = rows[:max_rows]
         payload = {'ok': True, 'source': source, 'source_file': source_file, 'count': len(sliced),
@@ -347,13 +398,17 @@ class JournalHandler(ApiHandler):
             return {'ok': False, 'error': 'to_tier must be one of research/paper/live'}
         if not confirm:
             return {'ok': False, 'error': 'confirmation required: pass confirmed=true to log a transition'}
-        from datetime import datetime
+        from datetime import datetime, timezone
         entry: Dict[str, Any] = {
             'from_tier': from_tier,
             'to_tier': to_tier,
             'actor': actor or 'user',
             'note': note,
-            'recorded_at_iso': datetime.utcnow().isoformat() + 'Z',
+            # timezone-aware, not the deprecated datetime.utcnow(): the naive
+            # form is deprecated in 3.12 and emits a DeprecationWarning, and
+            # mixing naive and aware stamps in the same JSONL log is a bug
+            # waiting to happen.
+            'recorded_at_iso': datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'),
         }
         ok, err = _append_transition(entry)
         if not ok:

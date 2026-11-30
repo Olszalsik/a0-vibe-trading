@@ -58,7 +58,7 @@
     <p class="vt-meta">Runs factor_analysis on the first N sample alphas per zoo.</p>
     <div class="vt-form-row">
       <label class="vt-field"><span>Codes (comma)</span><input type="text" x-model="bench.codes" /></label>
-      <label class="vt-field vt-field-narrow"><span>Sample per zoo</span><input type="number" min="1" max="10" x-model.number="bench.sample_per_zoo" /></label>
+      <label class="vt-field vt-field-narrow"><span>Sample per zoo</span><input type="number" min="1" max="5" x-model.number="bench.sample_per_zoo" /></label>
       <button class="vt-btn vt-btn-primary" @click="runBench()" :disabled="bench.loading">
         <span x-show="!bench.loading">Run</span>
         <span x-show="bench.loading">Running...</span>
@@ -101,7 +101,7 @@ function alphazooPage() {
     zoos: [],
     totalAlphas: 0,
     statusMessage: '',
-    bench: { codes: 'AAPL.US, 600519.SH', sample_per_zoo: 3, loading: 0, error: '', rows: [] },
+    bench: { codes: 'AAPL.US, 600519.SH', sample_per_zoo: 3, loading: false, error: '', rows: [] },
     csrf: function() { return ((document.querySelector('meta[name=csrf-token]') || {}).content || ''); },
     callApi: function(action, payload) {
       var self = this;
@@ -125,15 +125,23 @@ function alphazooPage() {
     runBench: function() {
       var self = this;
       if (!this.bench.codes) { this.bench.error = 'enter at least one code'; return; }
-      this.bench.loading = 1; this.bench.error = '';
+      this.bench.loading = true; this.bench.error = '';
       var codes = this.bench.codes.split(',').map(function(s){ return s.trim(); }).filter(Boolean);
       this.callApi('bench', { codes: codes, sample_per_zoo: this.bench.sample_per_zoo }).then(function(res) {
-        if (!res || !res.success) { self.bench.error = (res && res.error) || 'bench failed'; self.bench.rows = []; return; }
+        if (!res || !res.success) {
+          // Clear the flag on EVERY exit path. The failure branch used to
+          // `return` without clearing it, so one failed bench left the Run
+          // button permanently disabled with no way to retry.
+          self.bench.loading = false;
+          self.bench.error = (res && res.error) || 'bench failed';
+          self.bench.rows = [];
+          return;
+        }
         self.bench.rows = res.rows || [];
-        self.bench.loading = 0;
+        self.bench.loading = false;
       }).catch(function(e) {
         self.bench.error = 'bench failed: ' + (e && e.message);
-        self.bench.loading = 0;
+        self.bench.loading = false;
       });
     },
     formatNum: function(v) {

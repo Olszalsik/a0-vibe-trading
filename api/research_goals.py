@@ -20,79 +20,68 @@ Single-quote string literals only.
 
 from __future__ import annotations
 
-import asyncio
-import json
+import importlib.util as _ilu
 import os
 import sys
-from typing import Any, Dict, List
+from typing import Any, Dict
 
 from helpers.api import ApiHandler  # type: ignore
 
 
 PLUGIN_NAME = 'vibe_trading'
+# --- plugin-internal modules, resolved by ABSOLUTE PATH (AGENTS.md invariant 26)
+# The plugin root is deliberately NOT added to sys.path: nothing another plugin
+# installs can shadow these names, and no two call sites can end up with
+# different instances of the same module. See vibe_trading_loader.py.
 PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if PLUGIN_ROOT not in sys.path:
-    sys.path.insert(0, PLUGIN_ROOT)
-
+_vt = sys.modules.get('vibe_trading_loader')
+if _vt is None:
+    _spec = _ilu.spec_from_file_location(
+        'vibe_trading_loader', os.path.join(PLUGIN_ROOT, 'vibe_trading_loader.py'))
+    _vt = _ilu.module_from_spec(_spec)
+    sys.modules['vibe_trading_loader'] = _vt
+    _spec.loader.exec_module(_vt)
 # NOTE: NOT `from helpers import cache` -- inside the A0 server the framework
 # helpers package shadows the plugin's, and its cache API is (area, key)-shaped
 # with no TTL. This plugin-root module is shadow-proof. See vibe_trading_cache.py.
-import vibe_trading_cache as _cache
+_cache = _vt.load('vibe_trading_cache')
 # Two-venv trap: shared canonical binary resolver (plugin root, shadow-proof).
-import vibe_trading_bin as _bin
+_bin = _vt.load('vibe_trading_bin')
+# Shared warm MCP session pool (plugin root, shadow-proof).
+_mcp = _vt.load('vibe_trading_mcp')
 
 _LIST_NS = 'research_goals.list'
 _LIST_TTL_SECONDS = 30.0
 _GOAL_NS_PREFIX = 'research_goals.goal|'
+# Must end in '.*' to match vibe_trading_cache.invalidate()'s wildcard contract.
+_GOAL_WILDCARD = 'research_goals.*'
 _GOAL_TTL_SECONDS = 30.0
 
 _VALID_STATUS = ('draft', 'active', 'paused', 'complete', 'abandoned')
 
 
 async def _call_tool(cmd: str, name: str, arguments: Dict[str, Any], outer: float, inner: float) -> Dict[str, Any]:
-    try:
-        from mcp import ClientSession, StdioServerParameters
-        from mcp.client.stdio import stdio_client
-    except Exception as e:
-        return {'ok': False, 'error': 'mcp client not importable: ' + str(e)}
-
-    params = StdioServerParameters(command=cmd, args=[], env=None)
-
-    async def _run():
-        async with stdio_client(params) as (read, write):
-            async with ClientSession(read, write) as session:
-                await asyncio.wait_for(session.initialize(), timeout=_bin.MCP_INIT_TIMEOUT_S)
-                res = await asyncio.wait_for(session.call_tool(name, arguments), timeout=inner)
-                texts: List[str] = []
-                for item in (getattr(res, 'content', None) or []):
-                    txt = getattr(item, 'text', None)
-                    if txt is not None:
-                        texts.append(txt)
-                joined = '\n'.join(texts) if texts else ''
-                parsed: Any = None
-                try:
-                    parsed = json.loads(joined)
-                except Exception:
-                    parsed = None
-                if parsed is not None:
-                    return {'ok': True, 'data': parsed, 'raw': joined[:12000]}
-                return {'ok': True, 'raw': joined[:12000]}
-
-    try:
-        return await asyncio.wait_for(_run(), timeout=_bin.call_budget(outer, inner))
-    except Exception as e:
-        return {'ok': False, 'error': str(e)[:400]}
+    # Shared warm session pool -- no per-call server boot.
+    return await _mcp.call_tool(name, arguments, command=cmd, outer=outer,
+                               inner=inner, raw_limit=12000)
 
 
 def _invalidate_goal_caches(goal_id: str = '') -> None:
     _cache.invalidate(_LIST_NS)
-    _cache.invalidate(_GOAL_NS_PREFIX + '*')
+    # `invalidate()`'s wildcard contract is 'prefix.*' -- it strips the last two
+    # characters and matches with startswith(). The old call built
+    # 'research_goals.goal|*', which ends in '|*' not '.*', so the wildcard
+    # branch never matched ANY key and per-goal invalidation was a silent
+    # no-op: add_evidence / update_status left a stale goal in the cache.
+    # Invalidate exactly when we have an id, otherwise the whole namespace.
     if goal_id:
         _cache.invalidate(_GOAL_NS_PREFIX + goal_id)
+    else:
+        _cache.invalidate(_GOAL_WILDCARD)
 
 
 async def _goals_action(action: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-    cmd = _bin.resolve_mcp_command()
+    cmd = _bin.resolve_mcp_command_async()
     if not cmd:
         return {'ok': False, 'error': 'vibe-trading-mcp not found; check mcp_command and package installation'}
 

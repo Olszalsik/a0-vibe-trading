@@ -27,27 +27,33 @@ Single-quote string literals only.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import csv
+import importlib.util as _ilu
 import io
 import os
 import re
 import sys
-from datetime import datetime
-from typing import Any, Dict, List, Tuple
+from datetime import datetime, timezone
 
 from helpers.api import ApiHandler  # type: ignore
 
 
 PLUGIN_NAME = 'vibe_trading'
 PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if PLUGIN_ROOT not in sys.path:
-    sys.path.insert(0, PLUGIN_ROOT)
+_vt = sys.modules.get('vibe_trading_loader')
+if _vt is None:
+    _spec = _ilu.spec_from_file_location(
+        'vibe_trading_loader', os.path.join(PLUGIN_ROOT, 'vibe_trading_loader.py'))
+    _vt = _ilu.module_from_spec(_spec)
+    sys.modules['vibe_trading_loader'] = _vt
+    _spec.loader.exec_module(_vt)
 
 # NOTE: NOT `from helpers import cache` -- inside the A0 server the framework
 # helpers package shadows the plugin's, and its cache API is (area, key)-shaped
 # with no TTL. This plugin-root module is shadow-proof. See vibe_trading_cache.py.
-import vibe_trading_cache as _cache
+_cache = _vt.load('vibe_trading_cache')
 
 
 UPLOAD_DIR = os.path.join(PLUGIN_ROOT, 'journal_uploads')
@@ -67,7 +73,8 @@ def _safe_name(name):
 
 
 def _now_iso():
-    return datetime.utcnow().strftime('%Y%m%dT%H%M%S%f')[:-3] + 'Z'
+    # Timezone-aware, not the deprecated datetime.utcnow() (removed in 3.12+).
+    return datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%f')[:-3] + 'Z'
 
 
 def _ensure_dir():
@@ -90,7 +97,7 @@ def _list_uploads():
         out.append({
             'filename': fn,
             'size_bytes': stat.st_size,
-            'created_iso': datetime.utcfromtimestamp(stat.st_mtime).isoformat() + 'Z',
+            'created_iso': datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat().replace('+00:00', 'Z'),
             'path': full,
         })
     out.sort(key=lambda d: d.get('created_iso', ''), reverse=True)
@@ -128,18 +135,30 @@ def _invalidate_journal_cache():
 class JournalUploadHandler(ApiHandler):
     async def process(self, input, request):
         action = str(input.get('action', 'list')).strip().lower()
+        # Every action below does blocking filesystem work (makedirs, listdir,
+        # stat, a whole-file write) against the 9p mount that this host is known
+        # to wedge under load. Keep it off the event loop so one upload cannot
+        # stall every open chat. See AGENTS.md invariant 23.
         if action == 'upload':
-            return self._upload(input)
+            return await asyncio.to_thread(self._upload, input)
         if action == 'list':
-            return self._list()
+            return await asyncio.to_thread(self._list)
         if action == 'remove':
-            return self._remove(input)
+            return await asyncio.to_thread(self._remove, input)
         return {'ok': False, 'error': 'unknown action: ' + action}
 
     def _upload(self, input):
         filename = str(input.get('filename') or '').strip()
         content_b64 = str(input.get('content_b64') or '').strip()
-        size_hint = int(input.get('size_bytes') or 0)
+        # Coerced, never trusted: a non-numeric or negative `size_bytes` used
+        # to raise here and surface as an HTTP 500 instead of a clean error.
+        # It only feeds the progress message, so clamp nonsense to 0.
+        try:
+            size_hint = int(input.get('size_bytes') or 0)
+        except (TypeError, ValueError):
+            size_hint = 0
+        if size_hint < 0:
+            size_hint = 0
         if not filename:
             return {'ok': False, 'error': 'filename is required'}
         if not content_b64:
@@ -158,8 +177,19 @@ class JournalUploadHandler(ApiHandler):
             return {'ok': False, 'error': 'invalid CSV: ' + err}
         _ensure_dir()
         safe = _safe_name(filename)
-        stamp = datetime.utcnow().strftime('%Y%m%dT%H%M%SZ')
+        # Millisecond resolution, plus a uniquifier. At second resolution two
+        # uploads of the SAME filename inside one second resolved to the same
+        # target and the second silently overwrote the first.
+        stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%f')[:-3] + 'Z'
         target = os.path.join(UPLOAD_DIR, stamp + '_' + safe)
+        n = 1
+        while os.path.exists(target):
+            stem, ext = os.path.splitext(safe)
+            target = os.path.join(
+                UPLOAD_DIR, stamp + '_' + str(n) + '_' + stem + ext)
+            n += 1
+            if n > 50:  # pathological; refuse rather than spin
+                return {'ok': False, 'error': 'could not find a free filename'}
         try:
             with open(target, 'w', encoding='utf-8', newline='') as f:
                 f.write(text)

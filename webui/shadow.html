@@ -96,11 +96,11 @@ function shadowPage() {
     maxRules: 5,
     marketsText: 'china_a, hk, us, crypto',
     statusMessage: '',
-    loading: 0,
+    loading: false,
     uploads: [],
     reportPath: '',
     reportHtml: null,
-    reportLoading: 0,
+    reportloading: false,
     steps: [],
     summary: '',
     report: null,
@@ -131,18 +131,18 @@ function shadowPage() {
     viewReport: function() {
       var self = this;
       if (!this.reportPath) return;
-      this.reportLoading = 1;
+      this.reportLoading = true;
       this.reportHtml = 'loading';
       fetch('/api/plugins/vibe_trading/shadow', {
         method: 'POST', credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': self.csrf() },
         body: JSON.stringify({ action: 'report_html', path: this.reportPath }),
       }).then(function(r){ return r.json(); }).then(function(j) {
-        self.reportLoading = 0;
+        self.reportLoading = false;
         if (j && j.success && j.html) { self.reportHtml = j.html; }
         else { self.reportHtml = null; self.statusMessage = 'Report fetch failed: ' + ((j && j.error) || 'unknown'); }
       }).catch(function(e) {
-        self.reportLoading = 0; self.reportHtml = null;
+        self.reportLoading = false; self.reportHtml = null;
         self.statusMessage = 'Report fetch failed: ' + (e && e.message);
       });
     },
@@ -150,7 +150,7 @@ function shadowPage() {
       var self = this;
       if (!this.journalPath) { this.statusMessage = 'enter a journal path'; return; }
       var markets = this.marketsText.split(',').map(function(s){ return s.trim(); }).filter(Boolean);
-      this.loading = 1; this.steps = []; this.report = null; this.summary = '';
+      this.loading = true; this.steps = []; this.report = null; this.summary = '';
       this.reportPath = ''; this.reportHtml = null;
       this.callApi({
         journal_path: this.journalPath,
@@ -161,17 +161,17 @@ function shadowPage() {
         if (!res || !res.success) {
           self.statusMessage = 'Run loop failed: ' + ((res && res.error) || 'unknown');
           self.steps = (res && res.steps) || [];
-          self.loading = 0;
+          self.loading = false;
           return;
         }
         self.steps = res.steps || [];
         self.summary = res.summary || '';
         self.reportPath = res.report_path || '';
         self.report = res;
-        self.loading = 0;
+        self.loading = false;
       }).catch(function(e) {
         self.statusMessage = 'Run loop failed: ' + (e && e.message);
-        self.loading = 0;
+        self.loading = false;
       });
     }
   };

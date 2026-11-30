@@ -28,9 +28,9 @@ Single-quote string literals only.
 from __future__ import annotations
 
 import asyncio
+import importlib.util as _ilu
 import json
 import os
-import shutil
 import subprocess
 import sys
 from typing import Any, Dict, List
@@ -39,16 +39,26 @@ from helpers.api import ApiHandler  # type: ignore
 
 
 PLUGIN_NAME = 'vibe_trading'
+# --- plugin-internal modules, resolved by ABSOLUTE PATH (AGENTS.md invariant 26)
+# The plugin root is deliberately NOT added to sys.path: nothing another plugin
+# installs can shadow these names, and no two call sites can end up with
+# different instances of the same module. See vibe_trading_loader.py.
 PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if PLUGIN_ROOT not in sys.path:
-    sys.path.insert(0, PLUGIN_ROOT)
-
+_vt = sys.modules.get('vibe_trading_loader')
+if _vt is None:
+    _spec = _ilu.spec_from_file_location(
+        'vibe_trading_loader', os.path.join(PLUGIN_ROOT, 'vibe_trading_loader.py'))
+    _vt = _ilu.module_from_spec(_spec)
+    sys.modules['vibe_trading_loader'] = _vt
+    _spec.loader.exec_module(_vt)
 # NOTE: NOT `from helpers import cache` -- inside the A0 server the framework
 # helpers package shadows the plugin's, and its cache API is (area, key)-shaped
 # with no TTL. This plugin-root module is shadow-proof. See vibe_trading_cache.py.
-import vibe_trading_cache as _cache
+_cache = _vt.load('vibe_trading_cache')
 # Two-venv trap: shared canonical binary resolver (plugin root, shadow-proof).
-import vibe_trading_bin as _bin
+_bin = _vt.load('vibe_trading_bin')
+# Shared warm MCP session pool (plugin root, shadow-proof).
+_mcp = _vt.load('vibe_trading_mcp')
 
 _SUMMARY_NS = 'portfolio.summary'
 _SUMMARY_TTL_SECONDS = 120.0
@@ -69,7 +79,12 @@ def _vibe_cli_path() -> str:
     return cli or ''
 
 
-def _run_cli(cli: str, args: List[str], timeout: float) -> Dict[str, Any]:
+def _run_cli_sync(cli: str, args: List[str], timeout: float) -> Dict[str, Any]:
+    '''Blocking body of `_run_cli`; always invoked through asyncio.to_thread.
+
+    Kept as a plain function so the subprocess call stays trivially testable
+    and the async wrapper remains a one-liner.
+    '''
     try:
         proc = subprocess.run(
             [cli, '--no-rich', *args],
@@ -87,50 +102,36 @@ def _run_cli(cli: str, args: List[str], timeout: float) -> Dict[str, Any]:
         parsed = json.loads(out)
     except Exception:
         parsed = None
-    if proc.returncode != 0 and not out:
-        return {'ok': False, 'error': ((proc.stderr or '').strip()[:300]) or ('upstream CLI exited ' + str(proc.returncode))}
+    stderr = (proc.stderr or '').strip()
+    if proc.returncode != 0:
+        # A non-zero exit was reported as ok=True whenever the CLI printed
+        # anything at all, so a failed `portfolio refresh` rendered as a
+        # success on the page. Report the real failure.
+        detail = stderr[:300] or (out[:300] if out else 'no output')
+        return {
+            'ok': False,
+            'error': 'upstream CLI exited ' + str(proc.returncode) + ': ' + detail,
+            'exit_code': proc.returncode,
+        }
     result: Dict[str, Any] = {'ok': True, 'raw': out[:12000], 'exit_code': proc.returncode}
     if parsed is not None:
         result['data'] = parsed
-    stderr = (proc.stderr or '').strip()
     if stderr:
         result['stderr'] = stderr[:300]
     return result
 
 
+async def _run_cli(cli: str, args: List[str], timeout: float) -> Dict[str, Any]:
+    # MUST stay off the event loop. `portfolio refresh` is bounded at 240s and
+    # used to run inline, freezing the WHOLE Agent Zero server -- every open
+    # chat, every websocket -- for up to four minutes on a single button click.
+    return await asyncio.to_thread(_run_cli_sync, cli, args, timeout)
+
+
 async def _call_tool(cmd: str, name: str, arguments: Dict[str, Any], outer: float, inner: float) -> Dict[str, Any]:
-    try:
-        from mcp import ClientSession, StdioServerParameters
-        from mcp.client.stdio import stdio_client
-    except Exception as e:
-        return {'ok': False, 'error': 'mcp client not importable: ' + str(e)}
-
-    params = StdioServerParameters(command=cmd, args=[], env=None)
-
-    async def _run():
-        async with stdio_client(params) as (read, write):
-            async with ClientSession(read, write) as session:
-                await asyncio.wait_for(session.initialize(), timeout=_bin.MCP_INIT_TIMEOUT_S)
-                res = await asyncio.wait_for(session.call_tool(name, arguments), timeout=inner)
-                texts: List[str] = []
-                for item in (getattr(res, 'content', None) or []):
-                    txt = getattr(item, 'text', None)
-                    if txt is not None:
-                        texts.append(txt)
-                joined = '\n'.join(texts) if texts else ''
-                parsed: Any = None
-                try:
-                    parsed = json.loads(joined)
-                except Exception:
-                    parsed = None
-                if parsed is not None:
-                    return {'ok': True, 'data': parsed, 'raw': joined[:6000]}
-                return {'ok': True, 'raw': joined[:6000]}
-
-    try:
-        return await asyncio.wait_for(_run(), timeout=_bin.call_budget(outer, inner))
-    except Exception as e:
-        return {'ok': False, 'error': str(e)[:300]}
+    # Shared warm session pool -- no per-call server boot.
+    return await _mcp.call_tool(name, arguments, command=cmd, outer=outer,
+                               inner=inner, raw_limit=6000)
 
 
 def _connector_payload(input_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -145,7 +146,10 @@ class Portfolio(ApiHandler):
             return {'success': False, 'error': "missing 'action' (one of: summary, account, positions)"}
 
         if action in ('account', 'positions'):
-            from api import connectors as _conn
+            # Absolute-path import: the plugin root is not on sys.path, and
+            # `from api import connectors` would resolve a *second* copy of that
+            # module (see vibe_trading_loader.py).
+            _conn = _vt.load('connectors', 'api')
             res = await _conn._dispatch(action, _connector_payload(input_data))
             return {'success': bool(res.get('ok')), 'action': action, **res}
 
@@ -156,23 +160,32 @@ class Portfolio(ApiHandler):
                 if hit is not None:
                     return {'success': True, 'action': action, 'cached': True, **hit}
 
-            cmd = _bin.resolve_mcp_command()
+            cmd = _bin.resolve_mcp_command_async()
             if not cmd:
                 return {'success': False, 'action': action, 'error': 'vibe-trading-mcp not found (check the pinned mcp_command and the installed package)'}
 
             # MCP first: only call portfolio_summary when the live server
             # actually exposes it (upstream may add it later; today it is
             # registry-only, probe-verified through 0.1.15).
+            #
+            # Absolute-path loads, NOT `from api.tools import ...` /
+            # `from api.dashboard import ...`: the plugin root is deliberately
+            # NOT on sys.path (see vibe_trading_loader.py), so those forms
+            # either raised ModuleNotFoundError (HTTP 500 on the summary
+            # action) or -- once an extension had put the root back on
+            # sys.path -- imported a SECOND copy of the handler under a
+            # different key, with its own cache. That double-instance bug is
+            # exactly what vibe_trading_loader exists to prevent.
             names = []
-            from api.tools import _get_tools
             try:
-                tools_res = await _get_tools(force=False)
+                _api_tools = _vt.load('tools', 'api')
+                tools_res = await _api_tools._get_tools(force=False)
                 names = tools_res.get('tools') or []
             except Exception:
                 names = []
             if names and 'portfolio_summary' in names:
-                from api.dashboard import _call_tool  # bounded MCP round-trip
-                res = await _call_tool(cmd, 'portfolio_summary', {}, outer_timeout=30.0, inner_timeout=25.0)
+                _api_dash = _vt.load('dashboard', 'api')  # bounded MCP round-trip
+                res = await _api_dash._call_tool(cmd, 'portfolio_summary', {}, outer_timeout=30.0, inner_timeout=25.0)
                 if res.get('ok'):
                     _cache.set(cache_k, {'data': res.get('data', res.get('raw')), 'source': 'mcp'}, ttl=_SUMMARY_TTL_SECONDS)
                     return {'success': True, 'action': action, 'source': 'mcp', **res}
@@ -189,7 +202,7 @@ class Portfolio(ApiHandler):
                              '(not exposed by the installed server) or the upstream '
                              'vibe-trading CLI (pip install -U vibe-trading-ai, 0.1.15+)',
                 }
-            cli_res = _run_cli(cli, ['portfolio', 'show'], _CLI_SHOW_TIMEOUT_SECONDS)
+            cli_res = await _run_cli(cli, ['portfolio', 'show'], _CLI_SHOW_TIMEOUT_SECONDS)
             if not cli_res.get('ok'):
                 return {'success': False, 'action': action, 'source': 'cli', 'error': cli_res.get('error')}
             _cache.set(cache_k, {'data': cli_res.get('data'), 'raw': cli_res.get('raw'), 'source': 'cli'}, ttl=_SUMMARY_TTL_SECONDS)
@@ -199,7 +212,7 @@ class Portfolio(ApiHandler):
             cli = _vibe_cli_path()
             if not cli:
                 return {'success': False, 'action': action, 'error': 'upstream vibe-trading CLI not found; check cli_command and the plugin install'}
-            cli_res = _run_cli(cli, ['portfolio', 'refresh'], _CLI_REFRESH_TIMEOUT_SECONDS)
+            cli_res = await _run_cli(cli, ['portfolio', 'refresh'], _CLI_REFRESH_TIMEOUT_SECONDS)
             _cache.invalidate(_SUMMARY_NS)
             return {'success': bool(cli_res.get('ok')), 'action': action, **cli_res}
 
@@ -207,7 +220,7 @@ class Portfolio(ApiHandler):
             cli = _vibe_cli_path()
             if not cli:
                 return {'success': False, 'action': action, 'error': 'upstream vibe-trading CLI not found; check cli_command and the plugin install'}
-            cli_res = _run_cli(cli, ['portfolio', 'sources'], _CLI_SOURCES_TIMEOUT_SECONDS)
+            cli_res = await _run_cli(cli, ['portfolio', 'sources'], _CLI_SOURCES_TIMEOUT_SECONDS)
             return {'success': bool(cli_res.get('ok')), 'action': action, **cli_res}
 
         return {'success': False, 'error': "unknown action: " + repr(action) + " (expected: summary, refresh, sources, account, positions)"}

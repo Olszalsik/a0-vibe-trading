@@ -23,23 +23,89 @@ never raised, because a broken plugin install must not break framework boot.
 
 from __future__ import annotations
 
+import importlib.util as _ilu
 import json
 import logging
 import os
-import shutil
+import sys
+import threading
 from typing import Any, Dict, Optional, Tuple
 
 log = logging.getLogger(__name__)
 
 PLUGIN_NAME = "vibe_trading"
 PLUGIN_TITLE = "Vibe-Trading"
-from version_sync import read_plugin_yaml_version, sync_plugin_version, FALLBACK as _VS_FALLBACK
+
+# Serialises this plugin's read-modify-write of `usr/settings.json`. That key
+# is shared: `_set_current_mcp_servers` replaces the whole mcpServers map, so
+# an interleaved write with another plugin's registration (or the framework's
+# own writer) drops the other entry. Re-entrant because the fallback write
+# re-reads the file it is about to replace.
+_settings_lock = threading.RLock()
+
+# Absolute-path imports of this plugin's own modules (AGENTS.md invariant 26).
+# hooks.py is the FIRST module Agent Zero loads for this plugin -- helpers/
+# plugins.py:call_plugin_hook() imports it before any API handler exists -- so
+# it cannot depend on some handler having put the plugin root on sys.path
+# first. A bare `import version_sync` / `import vibe_trading_bin` here fails at
+# boot with ModuleNotFoundError. See vibe_trading_loader.py.
+#
+# Audit 2026-10-17 F-02: import-time loader exec is fail-open. If the
+# loader file is missing/corrupt, hooks.py must still import (with
+# version/bin lookups degraded) so one broken plugin never breaks boot.
+def _load_vt():
+    try:
+        vt = sys.modules.get('vibe_trading_loader')
+        if vt is not None:
+            return vt
+        spec = _ilu.spec_from_file_location(
+            'vibe_trading_loader', os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), 'vibe_trading_loader.py'))
+        if spec is None or spec.loader is None:
+            raise ImportError('vibe_trading: loader spec unavailable')
+        vt = _ilu.module_from_spec(spec)
+        sys.modules['vibe_trading_loader'] = vt
+        try:
+            spec.loader.exec_module(vt)
+        except Exception:
+            sys.modules.pop('vibe_trading_loader', None)
+            raise
+        return vt
+    except Exception as exc:
+        log.warning('vibe_trading hooks: loader unavailable (%s); version/bin lookups degraded', exc)
+        return None
+
+
+_vt = _load_vt()
+if _vt is not None:
+    _vs = _vt.load('version_sync')
+    read_plugin_yaml_version = _vs.read_plugin_yaml_version
+    sync_plugin_version = _vs.sync_plugin_version
+    _VS_FALLBACK = _vs.FALLBACK
+else:
+    # Degraded: loader missing (see F-02 above). Keep import alive with
+    # no-op shims; version/bin probes report unknown instead of crashing.
+    def read_plugin_yaml_version(*_a, **_k):
+        return None
+
+    def sync_plugin_version(*_a, **_k):
+        return {"ok": False, "degraded": True}
+
+    _VS_FALLBACK = "unknown"
+
 # Single source of truth for locating the upstream binaries (the two-venv
 # trap). hooks, the API handlers, execute.py and the discovery banner all
 # resolve through this module, so a probe can never target a different
 # install than the one registered here.
-import vibe_trading_bin as _bin
-PLUGIN_VERSION = read_plugin_yaml_version() or _VS_FALLBACK
+try:
+    _bin = _vt.load('vibe_trading_bin') if _vt is not None else None
+except Exception as exc:
+    log.warning('vibe_trading hooks: bin module unavailable (%s)', exc)
+    _bin = None
+try:
+    PLUGIN_VERSION = (read_plugin_yaml_version() or _VS_FALLBACK) if callable(read_plugin_yaml_version) else _VS_FALLBACK
+except Exception:
+    PLUGIN_VERSION = _VS_FALLBACK
 MCP_SERVER_KEY = "vibe-trading"  # the key inside mcpServers
 
 
@@ -79,14 +145,25 @@ def _merge_configs() -> Dict[str, Any]:
     Priority (lowest first):
       plugins/<name>/default_config.yaml
       usr/plugins/<name>/config.json
+
+    The user path comes from `vibe_trading_bin.user_config_path()`, which sits
+    next to default_config.yaml. It used to be a hardcoded
+    `/a0/usr/plugins/vibe_trading/config.json`, so off-container this read a
+    different file than the one `api/sync_mcp.py` wrote to.
     """
     cfg: Dict[str, Any] = {}
     cfg.update(_read_yaml(os.path.join(_plugin_root(), "default_config.yaml")))
-    user_cfg_path = os.path.join(
-        "/a0", "usr", "plugins", PLUGIN_NAME, "config.json"
-    )
-    cfg.update(_read_json(user_cfg_path))
+    cfg.update(_read_json(_bin.user_config_path()))
     return cfg
+
+
+def _settings_file() -> str:
+    """Absolute path of usr/settings.json.
+
+    Delegated to the shared resolver so every module agrees. The literal
+    `/a0/usr/settings.json` only resolved inside the container.
+    """
+    return _bin.settings_path()
 
 
 def _set_settings_delta(delta: Dict[str, Any]) -> None:
@@ -96,29 +173,50 @@ def _set_settings_delta(delta: Dict[str, Any]) -> None:
     framework cold-boot before helpers are ready), we fall back to a direct
     write into /a0/usr/settings.json so the MCP server is still registered
     for the next session.
-    """
-    try:
-        from helpers.settings import set_settings_delta  # type: ignore
-        set_settings_delta(delta)
-        return
-    except Exception as e:  # pragma: no cover
-        log.debug("[%s] set_settings_delta via helper failed: %s; falling back to direct write", PLUGIN_NAME, e)
 
-    # Direct write fallback — must preserve the rest of the file.
-    settings_path = "/a0/usr/settings.json"
-    if not os.path.isfile(settings_path):
-        log.warning("[%s] %s missing; cannot fallback-write", PLUGIN_NAME, settings_path)
-        return
-    try:
-        with open(settings_path, "r", encoding="utf-8") as f:
-            current = json.load(f) or {}
-    except Exception:
-        current = {}
-    current.update(delta)
-    tmp = settings_path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(current, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, settings_path)
+    The whole thing is serialised by `_settings_lock`. `mcp_servers` is a
+    SHARED framework key: `_set_current_mcp_servers` replaces the entire
+    mcpServers map, so an interleaved read-modify-write with another plugin
+    (or with the framework's own writer) deletes the other registration. The
+    framework's `set_settings_delta` is `{**get_settings(), **delta}` against
+    a process-global cached dict with no lock of its own, so the plugin has to
+    serialise its own side.
+    """
+    with _settings_lock:
+        try:
+            from helpers.settings import set_settings_delta  # type: ignore
+            set_settings_delta(delta)
+            return
+        except Exception as e:  # pragma: no cover
+            log.debug("[%s] set_settings_delta via helper failed: %s; falling back to direct write", PLUGIN_NAME, e)
+
+        # Direct write fallback — must preserve the rest of the file.
+        settings_path = _settings_file()
+        if not os.path.isfile(settings_path):
+            log.warning("[%s] %s missing; cannot fallback-write", PLUGIN_NAME, settings_path)
+            return
+        try:
+            with open(settings_path, "r", encoding="utf-8") as f:
+                current = json.load(f) or {}
+        except Exception:
+            current = {}
+        current.update(delta)
+        tmp = settings_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(current, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, settings_path)
+        # Refresh the framework's process-global settings cache. Without this
+        # the fallback write is INVISIBLE to get_settings() for the rest of
+        # the process, so the next set_settings_delta from anywhere rebuilds
+        # the file from the stale cached map and silently deletes the entry we
+        # just wrote.
+        try:
+            from helpers import settings as _framework_settings  # type: ignore
+            reloaded = _read_json(settings_path)
+            _framework_settings._settings = reloaded
+        except Exception:
+            log.debug("[%s] could not refresh the framework settings cache after a fallback write",
+                      PLUGIN_NAME)
 
 
 def _get_current_mcp_servers() -> Dict[str, Any]:
@@ -128,7 +226,7 @@ def _get_current_mcp_servers() -> Dict[str, Any]:
         raw = _settings.get_settings().get("mcp_servers", "")
     except Exception:
         try:
-            with open("/a0/usr/settings.json", "r", encoding="utf-8") as f:
+            with open(_settings_file(), "r", encoding="utf-8") as f:
                 raw = (json.load(f) or {}).get("mcp_servers", "")
         except Exception:
             raw = ""
@@ -147,6 +245,27 @@ def _get_current_mcp_servers() -> Dict[str, Any]:
 def _set_current_mcp_servers(servers: Dict[str, Any]) -> None:
     payload = json.dumps({"mcpServers": servers}, ensure_ascii=False)
     _set_settings_delta({"mcp_servers": payload})
+    # The resolver memoises the registered entry, keyed on settings.json's
+    # (mtime_ns, size). Drop it explicitly as well: a same-second rewrite can
+    # leave the stamp unchanged, and this module must never report the pin it
+    # just replaced as the one the probes will spawn.
+    _bin.invalidate_caches()
+
+
+def _is_truthy(value: Any) -> bool:
+    """Single definition of "this config value means ON".
+
+    `data_cache` was checked against {"1","true","True","yes","on"} when
+    building the server env but against {"1","true","yes","on"} in the status
+    snapshot, so a YAML `data_cache: True` (which lands in config.json as the
+    JSON string "True") really enabled the cache upstream while the status
+    panel reported it OFF. Both paths now call this.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _build_mcp_entry(cfg: Dict[str, Any]) -> Dict[str, Any]:
@@ -212,7 +331,7 @@ def _build_mcp_entry(cfg: Dict[str, Any]) -> Dict[str, Any]:
         if val:
             env[env_key] = str(val)
 
-    if str(cfg.get("data_cache") or "") in {"1", "true", "True", "yes", "on"}:
+    if _is_truthy(cfg.get("data_cache")):
         env["VIBE_TRADING_DATA_CACHE"] = "1"
 
     # Per-market data-source priority (upstream 0.1.15+). The plugin config
@@ -249,6 +368,17 @@ def _build_mcp_entry(cfg: Dict[str, Any]) -> Dict[str, Any]:
     # flag, but we stash it in env for downstream logging / connector checks.
     if cfg.get("risk_tier"):
         env["VIBE_TRADING_RISK_TIER"] = str(cfg["risk_tier"])
+
+    # api/risk_guard.py reads VIBE_TRADING_REQUIRE_CONFIRMATION, but nothing
+    # ever SET it, so the env branch was dead and the answer always came from
+    # config. Emit it when the user has actually expressed a preference, so
+    # the registered server and the handler agree. Deliberately NOT emitted
+    # for an unset key: an empty config must still produce no env block at all
+    # (see test_entry_hard_invariants), and the handler's own default is True.
+    if "require_explicit_confirmation" in cfg:
+        env["VIBE_TRADING_REQUIRE_CONFIRMATION"] = (
+            "1" if _is_truthy(cfg.get("require_explicit_confirmation")) else "0"
+        )
 
     entry: Dict[str, Any] = {"command": command, "args": list(args)}
     if env:
@@ -305,7 +435,7 @@ def _status_snapshot() -> Dict[str, Any]:
         "risk_tier": risk,
         "llm_provider": cfg.get("llm_provider"),
         "llm_model": cfg.get("llm_model"),
-        "data_cache": bool(str(cfg.get("data_cache") or "") in {"1", "true", "yes", "on"}),
+        "data_cache": _is_truthy(cfg.get("data_cache")),
     }
 
 
@@ -402,6 +532,7 @@ REQUIRED_FILES: Tuple[str, ...] = (
     "version_sync.py",
     "vibe_trading_cache.py",
     "vibe_trading_bin.py",
+    "vibe_trading_mcp.py",
     "scripts/check_v22_contract.py",
     "LICENSE",
     "README.md",
@@ -446,6 +577,8 @@ REQUIRED_FILES: Tuple[str, ...] = (
     "extensions/webui/chat-input-bottom-actions-end/vibe-trading-btn.html",
     "extensions/webui/get_tool_message_handler/vibe-trading-backtest-card.js",
     "tests/test_plugin_internals.py",
+    "tests/test_mcp_pool_live.py",
+    "tests/check_webui_js.mjs",
 )
 
 # Every handler the AGENTS.md contract advertises. Kept explicit so a renamed

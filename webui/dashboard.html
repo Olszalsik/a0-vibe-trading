@@ -216,7 +216,16 @@
           <span x-show="!patterns.loading">Detect chart patterns</span>
           <span x-show="patterns.loading">Scanning...</span>
         </button>
+        <label class="vt-field vt-field-inline"
+               title="Bypass the 24h handler cache. Normally unnecessary: the cache key already fingerprints the run directory's contents, so a re-run misses on its own.">
+          <input type="checkbox" x-model="backtest.force" />
+          <span>Force refresh</span>
+        </label>
       </div>
+
+      <p class="vt-meta" x-show="backtest.cached">
+        Served from cache. Tick <em>Force refresh</em> to re-run the MCP call.
+      </p>
 
       <div x-show="backtest.error" class="vt-error" x-text="backtest.error"></div>
 

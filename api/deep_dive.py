@@ -20,9 +20,8 @@ Single-quote string literals only (plugin-wide constraint).
 from __future__ import annotations
 
 import asyncio
-import json
+import importlib.util as _ilu
 import os
-import shutil
 import sys
 import time
 from typing import Any, Dict, List, Optional
@@ -31,14 +30,25 @@ from helpers.api import ApiHandler  # type: ignore
 
 
 PLUGIN_NAME = 'vibe_trading'
+# --- plugin-internal modules, resolved by ABSOLUTE PATH (AGENTS.md invariant 26)
+# The plugin root is deliberately NOT added to sys.path: nothing another plugin
+# installs can shadow these names, and no two call sites can end up with
+# different instances of the same module. See vibe_trading_loader.py.
 PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if PLUGIN_ROOT not in sys.path:
-    sys.path.insert(0, PLUGIN_ROOT)
-
+_vt = sys.modules.get('vibe_trading_loader')
+if _vt is None:
+    _spec = _ilu.spec_from_file_location(
+        'vibe_trading_loader', os.path.join(PLUGIN_ROOT, 'vibe_trading_loader.py'))
+    _vt = _ilu.module_from_spec(_spec)
+    sys.modules['vibe_trading_loader'] = _vt
+    _spec.loader.exec_module(_vt)
 # Two-venv trap: shared canonical binary resolver (plugin root, shadow-proof).
 # Resolves the SAME absolute binary hooks.install() registers, instead of a
 # bare PATH lookup that picks the app venv. See vibe_trading_bin.py.
-import vibe_trading_bin as _bin
+_bin = _vt.load('vibe_trading_bin')
+# Shared warm MCP session pool. The 4-section deep dive used to boot FOUR
+# concurrent stdio servers for one page load (a memory spike of ~1.2GB).
+_mcp = _vt.load('vibe_trading_mcp')
 
 
 _CACHE_TTL_SECONDS = 60.0
@@ -53,40 +63,9 @@ def _mcp_cmd() -> Optional[str]:
 
 
 async def _call_tool(cmd: str, name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
-    try:
-        from mcp import ClientSession, StdioServerParameters
-        from mcp.client.stdio import stdio_client
-    except Exception as e:
-        return {'ok': False, 'error': 'mcp client not importable: ' + str(e)}
-
-    params = StdioServerParameters(command=cmd, args=[], env=None)
-
-    async def _run():
-        async with stdio_client(params) as (read, write):
-            async with ClientSession(read, write) as session:
-                await asyncio.wait_for(session.initialize(), timeout=_INIT_TIMEOUT)
-                res = await asyncio.wait_for(
-                    session.call_tool(name, arguments), timeout=_INNER_TIMEOUT
-                )
-                texts: List[str] = []
-                for item in (getattr(res, 'content', None) or []):
-                    txt = getattr(item, 'text', None)
-                    if txt is not None:
-                        texts.append(txt)
-                joined = '\n'.join(texts) if texts else ''
-                parsed: Any = None
-                try:
-                    parsed = json.loads(joined)
-                except Exception:
-                    parsed = None
-                if parsed is not None:
-                    return {'ok': True, 'data': parsed, 'raw': joined[:4000]}
-                return {'ok': True, 'raw': joined[:4000]}
-
-    try:
-        return await asyncio.wait_for(_run(), timeout=_OUTER_TIMEOUT)
-    except Exception as e:
-        return {'ok': False, 'error': str(e)[:300]}
+    # Shared warm session pool -- no per-call server boot.
+    return await _mcp.call_tool(name, arguments, command=cmd, outer=25.0,
+                               inner=_INNER_TIMEOUT, raw_limit=4000)
 
 
 async def _gather_deep_dive(symbol: str) -> Dict[str, Any]:
@@ -190,7 +169,7 @@ class DeepDive(ApiHandler):
         # NOTE: NOT `from helpers import cache` -- inside the A0 server the framework
         # helpers package shadows the plugin's, and its cache API is (area, key)-shaped
         # with no TTL. This plugin-root module is shadow-proof. See vibe_trading_cache.py.
-        import vibe_trading_cache as _cache
+        _cache = _vt.load('vibe_trading_cache')  # absolute path; see vibe_trading_loader.py
         action = (payload or {}).get('action') or 'fetch'
         symbol = (payload or {}).get('symbol') or ''
         force = bool((payload or {}).get('force'))
@@ -209,13 +188,18 @@ class DeepDive(ApiHandler):
         if not force:
             hit = _cache.get(cache_key)
             if hit is not None:
-                hit['_cached'] = True
+                # Copy before stamping. `hit` is the SHARED cached object, and
+                # writing `hit['_cached'] = True` mutated it in place, so the
+                # next non-forced caller received a payload already claiming to
+                # be a cache hit and the flag never matched reality.
+                payload = dict(hit)
+                payload['_cached'] = True
                 return {
                     'ok': True,
                     'action': 'fetch',
                     'cached': True,
                     'symbol': symbol,
-                    'data': hit,
+                    'data': payload,
                 }
 
         result = await _gather_deep_dive(symbol)

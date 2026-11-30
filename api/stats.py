@@ -17,9 +17,8 @@ in webui/config.html.
 
 from __future__ import annotations
 
-import asyncio
+import importlib.util as _ilu
 import os
-import shutil
 import sys
 from typing import Any, Dict, List
 
@@ -28,18 +27,23 @@ from helpers.api import ApiHandler  # type: ignore
 
 PLUGIN_NAME = "vibe_trading"
 PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if PLUGIN_ROOT not in sys.path:
-    sys.path.insert(0, PLUGIN_ROOT)
+_vt = sys.modules.get('vibe_trading_loader')
+if _vt is None:
+    _spec = _ilu.spec_from_file_location(
+        'vibe_trading_loader', os.path.join(PLUGIN_ROOT, 'vibe_trading_loader.py'))
+    _vt = _ilu.module_from_spec(_spec)
+    sys.modules['vibe_trading_loader'] = _vt
+    _spec.loader.exec_module(_vt)
 
 # Two-venv trap: shared canonical binary resolver (plugin root, shadow-proof).
-import vibe_trading_bin as _bin
+_bin = _vt.load('vibe_trading_bin')
 
 
 class Stats(ApiHandler):
     async def process(self, input_data: Dict[str, Any], request) -> Dict[str, Any]:
-        import hooks  # type: ignore  # local plugin import
+        _hooks = _vt.load('hooks')  # absolute path; see vibe_trading_loader.py
 
-        snap = hooks.self_check()
+        snap = _hooks.self_check()
         snap["mcp_live_probe"] = await self._probe_mcp_server()
         snap["toggle_state"] = self._toggle_state()
         return snap
@@ -59,13 +63,16 @@ class Stats(ApiHandler):
         # boot (they used to race two, each under a 12s timer — see AGENTS.md
         # invariant 7). Raises nothing; the handler returns probed=False +
         # error on probe failure.
-        cmd = _bin.resolve_mcp_command()
+        cmd = _bin.resolve_mcp_command_async()
         if not cmd:
             return {"probed": False, "error": "vibe-trading-mcp not found (checked the "
                                               "pinned mcp_command, usr/settings.json, "
                                               "PATH and the well-known venv bin dirs)"}
         try:
-            from api import tools as _api_tools  # type: ignore  # local plugin import
+            # Absolute-path import: the plugin root is not on sys.path, and
+            # `from api import tools` would resolve a *second* copy of that
+            # module, silently missing the 15s cache the other handler filled.
+            _api_tools = _vt.load('tools', 'api')
             res = await _api_tools._get_tools(force=False)
         except Exception as e:  # pragma: no cover
             return {"probed": False, "error": str(e)[:300]}

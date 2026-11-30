@@ -191,12 +191,12 @@ function _buildActionButtons(toolName, parsed) {
     window.location.href = "/settings#vibe_trading";
   };
 
-  const openPage = () => {
-    // Plugin page lives at /usr/plugins/<name>/webui/page.html for user
-    // plugins and /plugins/<name>/webui/page.html for built-ins. Try
-    // the user-plugins path first, fall through on 404.
-    const userUrl = "/usr/plugins/vibe_trading/webui/page.html";
-    const builtinUrl = "/plugins/vibe_trading/webui/page.html";
+  const openPage = (file) => {
+    // Plugin pages live at /usr/plugins/<name>/webui/<file> for user plugins
+    // and /plugins/<name>/webui/<file> for built-ins. Try the user-plugins
+    // path first, fall through on 404.
+    const userUrl = "/usr/plugins/vibe_trading/webui/" + file;
+    const builtinUrl = "/plugins/vibe_trading/webui/" + file;
     fetch(userUrl, { method: "HEAD" })
       .then((r) => {
         window.open(r.ok ? userUrl : builtinUrl, "_blank", "noopener");
@@ -206,23 +206,18 @@ function _buildActionButtons(toolName, parsed) {
 
   if (toolName === "backtest") {
     buttons.push(
-      createActionButton(
-        "monitoring",
-        "Add to Shadow Account",
-        () => openConfig(),
-      ),
+      // Opens the Shadow Account page, not the settings modal: the button is
+      // labelled "Add to Shadow Account", so sending the user to Settings was a
+      // plain mismatch between the label and the destination.
+      createActionButton("monitoring", "Add to Shadow Account", () => openPage("shadow.html")),
     );
   } else if (toolName === "analyze_trade_journal") {
     buttons.push(
-      createActionButton(
-        "science",
-        "Extract shadow strategy",
-        () => openConfig(),
-      ),
+      createActionButton("science", "Extract shadow strategy", () => openPage("shadow.html")),
     );
   } else if (toolName === "factor_analysis") {
     buttons.push(
-      createActionButton("insights", "Browse Alpha Zoo", () => openPage()),
+      createActionButton("insights", "Browse Alpha Zoo", () => openPage("alphazoo.html")),
     );
   }
   return buttons;

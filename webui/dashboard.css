@@ -210,6 +210,29 @@
 .vt-dashboard .vt-field-narrow {
   flex: 0 0 140px;
 }
+/* Inline checkbox next to a button: .vt-field is a column layout for text
+   inputs, which would stretch a checkbox to full width. */
+.vt-dashboard .vt-field-inline {
+  flex: 0 0 auto;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  align-self: flex-end;
+  padding-bottom: 6px;
+  white-space: nowrap;
+}
+.vt-dashboard .vt-field-inline input[type='checkbox'] {
+  width: auto;
+  padding: 0;
+  margin: 0;
+}
+.vt-dashboard .vt-field-inline > span {
+  margin-bottom: 0;
+  text-transform: none;
+  letter-spacing: 0;
+  font-size: 12px;
+}
 .vt-dashboard .vt-field > span {
   font-size: 11px;
   text-transform: uppercase;

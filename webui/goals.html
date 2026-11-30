@@ -120,10 +120,10 @@
 function goalsPage() {
   return {
     goals: [],
-    form: { question: '', hypothesis: '', loading: 0 },
+    form: { question: '', hypothesis: '', loading: false },
     evText: {}, evSrc: {}, evLoading: '',
     statusMessage: '',
-    loading: 0,
+    loading: false,
     detailId: '', detailBody: '',
     csrf: function() { return ((document.querySelector('meta[name=csrf-token]') || {}).content || ''); },
     callApi: function(action, payload) {
@@ -160,9 +160,9 @@ function goalsPage() {
     },
     loadAll: function() {
       var self = this;
-      this.loading = 1;
+      this.loading = true;
       this.callApi('list', {}).then(function(res) {
-        self.loading = 0;
+        self.loading = false;
         if (res && res.success) {
           var d = res.data;
           self.goals = Array.isArray(d) ? d : ((d && (d.goals || d.items)) || []);
@@ -249,10 +249,10 @@ function goalsPage() {
     startGoal: function() {
       var self = this;
       if (!this.form.question.trim()) { this.statusMessage = 'enter a question'; return; }
-      this.form.loading = 1;
+      this.form.loading = true;
       this.callApi('start', { question: this.form.question.trim(), hypothesis: this.form.hypothesis.trim() })
         .then(function(res) {
-          self.form.loading = 0;
+          self.form.loading = false;
           if (res && res.success) {
             var d = res.data || {};
             var id = String(d.goal_id || d.id || '');

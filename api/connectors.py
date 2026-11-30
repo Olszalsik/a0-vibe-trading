@@ -22,28 +22,34 @@ Single-quote string literals only.
 
 from __future__ import annotations
 
-import asyncio
+import hashlib
+import importlib.util as _ilu
 import json
 import os
-import shutil
 import sys
-from typing import Any, Dict, List
+from typing import Any, Dict
 
 from helpers.api import ApiHandler  # type: ignore
 
 
 PLUGIN_NAME = 'vibe_trading'
 PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if PLUGIN_ROOT not in sys.path:
-    sys.path.insert(0, PLUGIN_ROOT)
+_vt = sys.modules.get('vibe_trading_loader')
+if _vt is None:
+    _spec = _ilu.spec_from_file_location(
+        'vibe_trading_loader', os.path.join(PLUGIN_ROOT, 'vibe_trading_loader.py'))
+    _vt = _ilu.module_from_spec(_spec)
+    sys.modules['vibe_trading_loader'] = _vt
+    _spec.loader.exec_module(_vt)
 
-# Theme B: cached read-only responses (list / account / positions).
 # NOTE: NOT `from helpers import cache` -- inside the A0 server the framework
 # helpers package shadows the plugin's, and its cache API is (area, key)-shaped
 # with no TTL. This plugin-root module is shadow-proof. See vibe_trading_cache.py.
-import vibe_trading_cache as _cache
+_cache = _vt.load('vibe_trading_cache')
 # Two-venv trap: shared canonical binary resolver (plugin root, shadow-proof).
-import vibe_trading_bin as _bin
+_bin = _vt.load('vibe_trading_bin')
+# Shared warm MCP session pool (plugin root, shadow-proof).
+_mcp = _vt.load('vibe_trading_mcp')
 
 # Theme B: per-action TTL for connector read-only responses.
 _LIST_NS = 'connectors.list'
@@ -55,38 +61,9 @@ _POSITIONS_TTL_SECONDS = 30.0
 
 
 async def _call_tool(cmd: str, name: str, arguments: Dict[str, Any], outer: float, inner: float) -> Dict[str, Any]:
-    try:
-        from mcp import ClientSession, StdioServerParameters
-        from mcp.client.stdio import stdio_client
-    except Exception as e:
-        return {'ok': False, 'error': 'mcp client not importable: ' + str(e)}
-
-    params = StdioServerParameters(command=cmd, args=[], env=None)
-
-    async def _run():
-        async with stdio_client(params) as (read, write):
-            async with ClientSession(read, write) as session:
-                await asyncio.wait_for(session.initialize(), timeout=_bin.MCP_INIT_TIMEOUT_S)
-                res = await asyncio.wait_for(session.call_tool(name, arguments), timeout=inner)
-                texts: List[str] = []
-                for item in (getattr(res, 'content', None) or []):
-                    txt = getattr(item, 'text', None)
-                    if txt is not None:
-                        texts.append(txt)
-                joined = '\n'.join(texts) if texts else ''
-                parsed: Any = None
-                try:
-                    parsed = json.loads(joined)
-                except Exception:
-                    parsed = None
-                if parsed is not None:
-                    return {'ok': True, 'data': parsed, 'raw': joined[:6000]}
-                return {'ok': True, 'raw': joined[:6000]}
-
-    try:
-        return await asyncio.wait_for(_run(), timeout=_bin.call_budget(outer, inner))
-    except Exception as e:
-        return {'ok': False, 'error': str(e)[:300]}
+    # Shared warm session pool -- no per-call server boot.
+    return await _mcp.call_tool(name, arguments, command=cmd, outer=outer,
+                               inner=inner, raw_limit=6000)
 
 
 def _connection_opt(payload: Dict[str, Any]) -> str:
@@ -102,8 +79,25 @@ def _populate(arguments: Dict[str, Any], payload: Dict[str, Any], keys) -> Dict[
     return arguments
 
 
+def _args_cache_key(ns: str, arguments: Dict[str, Any]) -> str:
+    '''Unambiguous cache key for a tool argument dict.
+
+    The old key was a joined string of `k="v"` pairs, which is injectable: a
+    caller passing `connection='x"|host="y'` produced the SAME key as a caller
+    passing `{'connection': 'x', 'host': 'y'}` and was served the other
+    account's cached `trading_account` payload. Hash a canonical JSON encoding
+    instead -- sorted keys, exact types, and an escape-free representation, so
+    two different argument dicts can never share a key.
+    '''
+    try:
+        blob = json.dumps(arguments, sort_keys=True, default=str)
+    except Exception:
+        blob = repr(sorted((str(k), str(v)) for k, v in arguments.items()))
+    return ns + '|' + hashlib.sha256(blob.encode('utf-8')).hexdigest()[:32]
+
+
 async def _dispatch(action: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-    cmd = _bin.resolve_mcp_command()
+    cmd = _bin.resolve_mcp_command_async()
     if not cmd:
         return {'ok': False, 'error': 'vibe-trading-mcp not found; check mcp_command and the plugin install'}
 
@@ -132,7 +126,7 @@ async def _dispatch(action: str, payload: Dict[str, Any]) -> Dict[str, Any]:
     if action == 'account':
         arguments = {}
         _populate(arguments, payload, ('connection', 'host', 'port', 'client_id', 'account'))
-        _account_key = _ACCOUNT_NS + '|' + '|'.join('{}="{}"'.format(k, v) for k, v in sorted(arguments.items()))
+        _account_key = _args_cache_key(_ACCOUNT_NS, arguments)
         hit = _cache.get(_account_key)
         if hit is not None:
             return {'ok': True, 'data': hit, 'cached': True}
@@ -144,7 +138,7 @@ async def _dispatch(action: str, payload: Dict[str, Any]) -> Dict[str, Any]:
     if action == 'positions':
         arguments = {}
         _populate(arguments, payload, ('connection', 'host', 'port', 'client_id', 'account'))
-        _positions_key = _POSITIONS_NS + '|' + '|'.join('{}="{}"'.format(k, v) for k, v in sorted(arguments.items()))
+        _positions_key = _args_cache_key(_POSITIONS_NS, arguments)
         hit = _cache.get(_positions_key)
         if hit is not None:
             return {'ok': True, 'data': hit, 'cached': True}
